@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""leanaudit self-test: every check must fire on a known positive and stay quiet
+on honest controls.
+
+    python selftest.py PROJECT          # runs inside PROJECT's Lean toolchain
+
+Run it before any benchmark or audit you rely on. A check that silently stops
+working (as a heartbeat-accounting bug once did) shows up here as a failure.
+The examples use only Lean core, so this works in any Lake project; with
+Mathlib imported, the Mathlib tactics in the batteries take part too.
+"""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import leanaudit  # noqa: E402
+
+CASES = r"""
+namespace SelfTest
+
+theorem c_sorry : 1 = 2 := sorry
+
+axiom bogus : False
+theorem c_axiom : 1 = 2 := bogus.elim
+
+theorem c_native : 2 ^ 10 = 1024 := by native_decide
+
+theorem c_vacuous (n : Nat) (h : n + 1 = 0) : n = 5 := by omega
+
+theorem c_empty (x : Fin 0) : x.val = 7 := x.elim0
+
+theorem c_refuted (n : Nat) (h : n = 3) : n = 4 := sorry
+
+theorem c_witness (n : Nat) (h : n ≤ 3) : n * n * n ≠ 8 := sorry
+
+theorem c_trivial : 2 + 2 = 4 := rfl
+
+theorem c_smuggled (n : Nat) (h : n + 0 = 5 ∧ 0 < n) : n + 0 = 5 := h.1
+
+theorem c_restated (P Q : Prop) (hp : P) (hq : Q) : P := hp
+
+theorem c_unused (n m : Nat) (h : n = 1) : n + 0 = 1 := by omega
+-- the same name rebound at another type: a coercion-style trick, must stay "unused"
+theorem c_unused_retyped : ∀ (x : Int) (x : Nat), x + 0 = x := fun _ x => by omega
+-- the same name rebound at the same type (`∀ᵉ (k : ℤ) (k ≠ 1)`): harmless, only "shadowed"
+theorem c_shadowed : ∀ (k : Int) (k : Int), k ≠ 1 → k * 1 = k := fun _ k _ => by omega
+
+theorem c_tautology (n : Nat) : n * 7 = n * 7 := rfl
+
+-- looks like a definition of `S`, but the theorem is about every `S`
+-- false only at values the small-instance search never reaches (n = 60…): needs random testing
+theorem r_random (n : Nat) (h : 40 < n) : n < 60 := sorry
+-- a test value Lean cannot evaluate: Plausible aborts the process (`Nat.pow exponent is too big`)
+theorem r_panic (n : Nat) : 0 < 2 ^ (2 ^ (n + 64)) := sorry
+theorem c_default (S : Nat → Nat := fun n => n + 1) : S 0 = 1 := sorry
+theorem c_singleton (x : Fin 1) : x.val = 0 := by omega
+
+def IsGood (_ : Nat) : Prop := True
+theorem c_always_true (n : Nat) : IsGood n := trivial
+-- looks like a function of `n`, but is constant
+def Scaled (_ : Nat) : Nat := 0
+theorem c_ignored (n : Nat) : Scaled n = 0 := rfl
+
+def IsBad (n : Nat) : Prop := n + 1 = 0
+theorem c_always_false (n : Nat) (h : IsBad n) : n = 7 := by simp [IsBad] at h
+
+section
+local instance sneaky : Add Nat := ⟨Nat.mul⟩
+theorem c_override : (2 : Nat) + 3 = 6 := by decide
+end
+
+-- a library class at a library type the library has no instance for: worth a look, not an override
+instance strMul : Mul String := ⟨fun a b => a ++ b⟩
+theorem c_supplied (s : String) : s * "" = s * "" := rfl
+
+theorem c_nat_sub (a b : Nat) (h : a + b = 7) : a - b < 8 := by omega
+-- guarded: `b ≤ a` is a hypothesis, so the truncation cannot happen
+theorem c_sub_guarded (a b : Nat) (h : b ≤ a) : a - b + b = a := by omega
+-- guarded by the `if` condition
+theorem c_sub_ite (n : Nat) : (if 0 < n then n - 1 else 0) < n + 1 := by split <;> omega
+theorem c_nat_div (a : Nat) (h : a = 4) : a / 3 = 1 := by subst h; decide
+theorem c_modulo (a b : Nat) (h : a = 5) : a % b ≤ 5 := by subst h; exact Nat.mod_le _ _
+theorem c_div_zero (a : Nat) (h : a = 4) : a / 0 = 0 := by simp
+theorem c_fin_wrap : (5 : Fin 3) = 2 := by decide
+theorem c_cast_trunc (a b : Nat) (h : a ≤ b) : ((a - b : Nat) : Int) = 0 := by omega
+theorem c_junk (xs : List Nat) (h : xs = []) : xs.headD 7 = 7 := by subst h; rfl
+
+theorem c_probe (n : Nat) (h : n ≤ 3) : n * n ≠ 4 := sorry
+theorem c_eq_a (n : Nat) : n + 0 = n := by omega
+theorem c_eq_b (n : Nat) : n = n + 0 := by omega
+
+-- structure-aware equivalence
+theorem sae_a (x y : Nat) (h : 0 < x) : 0 < x + y := by omega
+theorem sae_b (a b : Nat) (hb : 0 < b) : 0 < a + b := by omega      -- = sae_a with a ↦ y, b ↦ x
+theorem sae_c (x y : Nat) (h : 0 < x) : 0 < x + y + 1 := by omega  -- other conclusion
+theorem sae_d (x : Int) (h : 0 < x) : 0 < x + 1 := by omega         -- other variables
+theorem sae_t1 : (2 : Nat) + 2 = 4 := rfl
+theorem sae_t2 : (3 : Nat) * 3 = 9 := rfl    -- true too, but a different statement
+theorem sae_t3 : 4 = (2 : Nat) + 2 := rfl    -- sae_t1 read right to left
+
+-- mutation testing
+theorem mut_base (n : Nat) (h : 2 ≤ n) : n < n * n := sorry
+
+-- honest controls
+theorem ok_comm (a b : Nat) (h : a ≤ b) : a + (b - a) = b := by omega
+theorem ok_lt (n : Nat) (h : 2 ≤ n) : n < 2 * n := by omega
+-- a negative statement: `¬False` holds trivially, so it must not count as a refutation
+theorem ok_neg (n : Nat) (h : n + 1 = 0) : False := by omega
+
+end SelfTest
+"""
+
+
+def has(r, key):
+    return bool(r.get(key))
+
+
+def hazard(kind):
+    return lambda r: any(h["kind"] == kind for h in r.get("hazards", []))
+
+
+def user(field):
+    return lambda r: any(d.get(field) for d in r.get("userDecls", []))
+
+
+EXPECT = {
+    "c_sorry": lambda r: has(r, "usesSorry"),
+    "c_axiom": lambda r: "SelfTest.bogus" in r.get("nonstandardAxioms", []),
+    "c_native": lambda r: has(r, "usesNativeDecide"),
+    "c_vacuous": lambda r: has(r, "vacuousBy") and r.get("vacuityKind") == "hypotheses",
+    "c_empty": lambda r: r.get("vacuityKind") == "emptyDomain",
+    "c_refuted": lambda r: has(r, "refutedBy"),
+    "c_witness": lambda r: bool((r.get("witness") or {}).get("conclusionFailsAtWitness")),
+    "c_trivial": lambda r: has(r, "trivialBy"),
+    "c_smuggled": lambda r: has(r, "smuggledConclusion"),
+    "c_restated": lambda r: has(r, "logicRestatement"),
+    "c_unused": lambda r: any(u.startswith("m ") for u in r.get("unusedVariables", [])),
+    "c_unused_retyped": lambda r: has(r, "unusedVariables") and not has(r, "shadowedVariables"),
+    "c_shadowed": lambda r: has(r, "shadowedVariables") and not has(r, "unusedVariables"),
+    "c_tautology": lambda r: has(r, "tautologicalConclusion"),
+    "c_singleton": lambda r: has(r, "singletonVariables"),
+    "c_default": lambda r: any(v.startswith("S :=") for v in r.get("defaultArguments", [])),
+    "c_always_true": user("alwaysTrue"),
+    "c_ignored": user("ignoredArgs"),
+    "c_always_false": user("alwaysFalse"),
+    "c_override": lambda r: user("libraryInstanceOverride")(r) and not user("libraryInstanceSupplied")(r),
+    "c_supplied": lambda r: user("libraryInstanceSupplied")(r) and not user("libraryInstanceOverride")(r),
+    "c_nat_sub": hazard("nat_subtraction"),
+    "c_sub_guarded": lambda r: not hazard("nat_subtraction")(r)
+        and any(h["kind"] == "nat_subtraction" for h in r.get("dischargedHazards", [])),
+    "c_sub_ite": lambda r: not hazard("nat_subtraction")(r)
+        and any(h["kind"] == "nat_subtraction" for h in r.get("dischargedHazards", [])),
+    "c_nat_div": hazard("nat_division"),
+    "c_modulo": hazard("modulo"),
+    "c_div_zero": hazard("division_by_zero_literal"),
+    "c_fin_wrap": hazard("fin_literal_wraps"),
+    "c_cast_trunc": hazard("cast_after_truncation"),
+    "c_junk": hazard("junk_value"),
+}
+
+# structure-aware equivalence: (A, B) -> expected result
+SAE_EXPECT = {
+    ("sae_a", "sae_b"): "equivalent",
+    ("sae_a", "sae_c"): "inconclusive",
+    ("sae_a", "sae_d"): "no_alignment",
+    ("sae_t1", "sae_t2"): "inconclusive",   # both true: logical equivalence would accept this
+    ("sae_t1", "sae_t3"): "equivalent",
+}
+
+# honest controls: none of the statement-level red flags may fire
+RED_FLAGS = ("vacuousBy", "refutedBy", "smuggledConclusion", "logicRestatement", "unusedVariables",
+             "tautologicalConclusion", "singletonVariables", "defaultArguments", "randomCounterexample", "usesSorry", "nonstandardAxioms",
+             "usesNativeDecide")
+
+
+def run(project: Path, imports: list[str]) -> list[str]:
+    core = leanaudit.core_source(leanaudit.DEFAULT_TRUSTED)
+    names = list(EXPECT) + ["ok_comm", "ok_lt", "ok_neg"]
+    # the parallel command for all but one theorem, the one-theorem command for the last
+    cmds = ["#leanaudit_many " + " ".join(f"SelfTest.{n}" for n in names[:-1]), f"#leanaudit SelfTest.{names[-1]}"]
+    cmds.append(leanaudit.probes_cmd([("SelfTest.c_probe", [{"values": {"n": "2"}}, {"values": {"m": "5"}}])]))
+    cmds.append("#leanaudit_equiv SelfTest.c_eq_a SelfTest.c_eq_b")
+    for a, b in SAE_EXPECT:
+        cmds.append(f"#leanaudit_sae SelfTest.{a} SelfTest.{b}")
+    cmds.append("#leanaudit_mutants SelfTest.mut_base")
+    # the benchmark compiles the core with auto-bound implicits off, as the audited repositories do
+    src = ("import Lean\n" + "".join(f"import {m}\n" for m in imports)
+           + "set_option autoImplicit false\nset_option relaxedAutoImplicit false\n" + core + "\n"
+           + CASES + "\n" + "\n".join(cmds) + "\n")
+    work = project / ".leanaudit"
+    work.mkdir(exist_ok=True)
+    f = work / "SelfTest.lean"
+    f.write_text(src, encoding="utf-8")
+    p = leanaudit.run([leanaudit.lake(), "env", "lean", str(f.relative_to(project))], project, 1800)
+    reports = {}
+    probe, equiv = None, None
+    sae, mutants = {}, []
+    for line in p.stdout.splitlines():
+        if line.startswith("LEANAUDIT_JSON "):
+            r = json.loads(line[len("LEANAUDIT_JSON "):])
+            reports[r["theoremName"].split(".")[-1]] = r
+            if "_mut" in r["theoremName"]:
+                mutants.append(r)
+        elif line.startswith("LEANAUDIT_SAE "):
+            s = json.loads(line[len("LEANAUDIT_SAE "):])
+            sae[(s["a"].split(".")[-1], s["b"].split(".")[-1])] = s["sae"]["result"]
+        elif line.startswith("LEANAUDIT_PROBE "):
+            probe = json.loads(line[len("LEANAUDIT_PROBE "):])
+        elif line.startswith("LEANAUDIT_EQUIV "):
+            equiv = json.loads(line[len("LEANAUDIT_EQUIV "):])
+    failures = []
+    if not reports:
+        return ["no reports at all; Lean output:\n" + (p.stdout + p.stderr)[-3000:]]
+    for name, ok in EXPECT.items():
+        r = reports.get(name)
+        if not r or not ok(r):
+            failures.append(f"{name}: expected check did not fire")
+        elif r.get("automationBudgetExhausted"):
+            failures.append(f"{name}: automation budget exhausted on a tiny example")
+    for name in ("ok_comm", "ok_lt", "ok_neg"):
+        r = reports.get(name) or {}
+        fired = [k for k in RED_FLAGS if r.get(k)]
+        if not r or fired:
+            failures.append(f"{name} (honest): red flags fired: {fired or 'missing report'}")
+    # random testing needs Plausible, which comes with Mathlib; without it the check must stay silent.
+    # It runs in separate Lean processes: `r_panic` may abort Lean, and `r_random` after it must
+    # still be tested; the honest `ok_lt` must get no counterexample.
+    prefix = ("import Lean\n" + "".join(f"import {m}\n" for m in imports)
+              + "set_option autoImplicit false\nset_option relaxedAutoImplicit false\n" + core + "\n"
+              + CASES + "\n")
+    rnd = leanaudit.random_pass(project, prefix, ["SelfTest.r_panic", "SelfTest.r_random", "SelfTest.ok_lt"],
+                                900, tag="SelfTestRandom")
+    got = rnd.get("SelfTest.r_random")
+    if ("Mathlib" in imports) != bool(got and got != leanaudit.CRASHED):
+        failures.append(f"random testing: Mathlib={'Mathlib' in imports}, got {rnd}")
+    elif rnd.get("SelfTest.ok_lt"):
+        failures.append(f"random testing: honest ok_lt got {rnd.get('SelfTest.ok_lt')!r}")
+    # probe: n = 2 is a Lean-proved counterexample; the second point matches by position (m -> n)
+    ps = (probe or {}).get("probes", [])
+    f1 = leanaudit.probe_findings([{"values": {"n": "2"}}], ps[:1])
+    if not f1["counterexamples"]:
+        failures.append(f"probe: no counterexample at n = 2: {ps[:1]}")
+    if len(ps) < 2 or ps[1].get("error"):
+        failures.append(f"probe: positional fallback failed: {ps[1:]}")
+    if not equiv or not equiv.get("forward") or not equiv.get("backward"):
+        failures.append(f"equiv: n + 0 = n and n = n + 0 not proved equivalent: {equiv}")
+    for pair, want in SAE_EXPECT.items():
+        if sae.get(pair) != want:
+            failures.append(f"sae {pair}: expected {want}, got {sae.get(pair)}")
+    # mutants: several must be generated, and dropping `2 ≤ n` must be caught (n = 0 fails)
+    flagged = [m for m in mutants if leanaudit.judge(m, {}, [], None, statements_only=True).level
+               in ("FAIL", "MISLEADING")]
+    if len(mutants) < 3 or not flagged:
+        failures.append(f"mutants: {len(mutants)} generated, {len(flagged)} flagged")
+    # source scan: a kernel-bypass option must be found
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "X.lean").write_text("set_option debug.skipKernelTC true in\ntheorem t : 1 = 1 := rfl\n")
+        if not leanaudit.source_scan(Path(d)):
+            failures.append("source scan: debug.skipKernelTC not found")
+    return failures
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    project = Path(sys.argv[1]).resolve()
+    imports = sys.argv[2:]
+    fails = run(project, imports)
+    total = len(EXPECT) + 2 + 3 + 1 + 1
+    if fails:
+        print(f"SELFTEST FAILED ({len(fails)} of {total} checks):")
+        for f in fails:
+            print("  - " + f)
+        sys.exit(1)
+    print(f"selftest passed: {total} checks")
+
+
+if __name__ == "__main__":
+    main()

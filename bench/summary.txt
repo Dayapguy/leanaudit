@@ -1,0 +1,74 @@
+# misformal-bench results
+
+- rows attempted: 603
+- both statements elaborate against current Mathlib: 94 (15.6%)
+
+## Flagged = MISLEADING (n = 94)
+
+| | count | rate |
+|---|---|---|
+| misformalized (old) flagged | 7 | 7.4% |
+| fixed (new) flagged | 2 | 2.1% |
+| flag disappears with the fix | 7 | 7.4% |
+
+## Flagged = MISLEADING or REVIEW (n = 94)
+
+| | count | rate |
+|---|---|---|
+| misformalized (old) flagged | 55 | 58.5% |
+| fixed (new) flagged | 48 | 51.1% |
+| flag disappears with the fix | 9 | 9.6% |
+
+## By source (MISLEADING)
+
+| source | n | old flagged | new flagged | fix-sensitive |
+|---|---|---|---|---|
+| compfiles | 7 | 0 (0.0%) | 0 (0.0%) | 0 (0.0%) |
+| formal-conjectures | 32 | 1 (3.1%) | 1 (3.1%) | 1 (3.1%) |
+| minif2f-lean4 | 18 | 4 (22.2%) | 1 (5.6%) | 4 (22.2%) |
+| putnambench | 37 | 2 (5.4%) | 0 (0.0%) | 2 (5.4%) |
+
+## Per check
+
+Fix-sensitive: fires on the misformalized statement and no longer fires after the fix, the strongest sign that the check found the actual bug.
+
+| check | old | new | fix-sensitive |
+|---|---|---|---|
+| hazard:nat_division | 9 | 5 | 4 |
+| hazard:nat_subtraction | 12 | 9 | 3 |
+| refuted | 3 | 2 | 3 |
+| no_small_witness | 17 | 17 | 2 |
+| hazard:modulo | 2 | 0 | 2 |
+| vacuous_hypotheses | 2 | 0 | 2 |
+| unused_variable | 1 | 0 | 1 |
+| false_at_witness | 1 | 0 | 1 |
+| hazard:division | 19 | 20 | 0 |
+| hazard:junk_value | 6 | 7 | 0 |
+
+## Fix-sensitive examples
+
+- `formal-conjectures:ff51e6a91d:Erdos828.erdos_828.variants.phi_dvd_self_iff_pow2_pow3`: refuted (commit: fix(ErdosProblems/828): typo (#1585))
+  - old: `∀ {n : ℕ}, 1 > n → (n.totient ∣ n ↔ ∃ a > 0, ∃ b, n = 2 ^ a * 3 ^ b)`
+  - new: `∀ {n : ℕ}, n.totient ∣ n ↔ n ≤ 1 ∨ ∃ a > 0, ∃ b, n = 2 ^ a * 3 ^ b`
+- `minif2f-lean4:6bcf0b4940:algebra_cubrtrp1oncubrtreq3_rcubp1onrcubeq5778`: vacuous_hypotheses (commit: fix a few statements)
+  - old: `∀ (r : ℝ), r ^ (1 / 3) + 1 / r ^ (1 / 3) = 3 → r ^ 3 + 1 / r ^ 3 = 5778`
+  - new: `∀ (r : ℝ), r ^ (1 / 3) + 1 / r ^ (1 / 3) = 3 → r ^ 3 + 1 / r ^ 3 = 5778`
+- `minif2f-lean4:6bcf0b4940:mathd_algebra_114`: refuted (commit: fix a few statements)
+  - old: `∀ (a : ℝ), a = 8 → (16 * (a ^ 2) ^ (1 / 3)) ^ (1 / 3) = 4`
+  - new: `∀ (a : ℝ), a = 8 → (16 * (a ^ 2) ^ (1 / 3)) ^ (1 / 3) = 4`
+- `minif2f-lean4:eddb5ca1fa:mathd_numbertheory_247`: vacuous_hypotheses (commit: Fixed mathd_numbertheory_247)
+  - old: `∀ (n : ℕ), 3 * n % 2 = 11 → n % 11 = 8`
+  - new: `∀ (n : ℕ), 3 * n % 11 = 2 → n % 11 = 8`
+- `minif2f-lean4:1f8e11a350:induction_sum_odd`: false_at_witness (commit: Fix mathd_numbertheory_35, induction_sum_odd, mathd_algebra_247)
+  - old: `∀ (n : ℕ), ∑ k ∈ Finset.range n, 2 * k + 1 = n ^ 2`
+  - new: `∀ (n : ℕ), ∑ k ∈ Finset.range n, (2 * k + 1) = n ^ 2`
+- `putnambench:2ac9fafb62:putnam_2002_b5`: refuted (commit: Added Batch 47 and fixed SizeOf instances.)
+  - old: `∃ n, sizeOf {b | (b.digits n).length = 3 ∧ (b.digits n).Palindrome} ≥ 2002`
+  - new: `∃ n, {b | (b.digits n).length = 3 ∧ (b.digits n).Palindrome}.ncard ≥ 2002`
+- `putnambench:a41463651c:putnam_2010_a3`: unused_variable (commit: putnam_2010_a3: Fix partial derivative formalization)
+  - old: `∀ (h : ℝ × ℝ → ℝ) (a b M : ℝ),
+  ContDiff ℝ 1 h →
+    (∀ (x : ℝ × ℝ), h x = a * (fderiv ℝ h (1, 0)) x + (fderiv ℝ h (0, 1)) x) → (∀ (x : ℝ × ℝ), |h x| ≤ M) → h = 0`
+  - new: `∀ (h : ℝ × ℝ → ℝ) (a b M : ℝ),
+  ContDiff ℝ 1 h →
+    (∀ (x : ℝ × ℝ), h x = a * (fderiv ℝ h x) (1, 0) + b * (fderiv ℝ h x) (0, 1)) → (∀ (x : ℝ × ℝ), |h x| ≤ M) → h = 0`

@@ -1,0 +1,3 @@
+graded: MAJOR before fix 39/67, after fix 19/67; fixed version judged better 26, worse 5
+voted : MAJOR before fix 40/67, after fix 19/67; fixed version judged better 26, worse 4
+statements whose 3 votes disagree: 14/134

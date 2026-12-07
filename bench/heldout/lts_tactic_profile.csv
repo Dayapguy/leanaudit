@@ -1,0 +1,22 @@
+tactic,attempts,closed,total_ms,share_of_tactic_time,ms_in_successful_attempts
+(intros; simp_all),12607,9,6149086,0.2820,464
+(intros; grind),12515,22,4069794,0.1866,10285
+(intros; norm_num at *),7550,0,3742774,0.1716,0
+(intros; norm_num),5013,0,1986352,0.0911,0
+(intros; simp_all [ D ]),5346,0,1339448,0.0614,0
+(intros; simp [ D ]),5350,1,1180614,0.0541,6
+(intros; unfold D simp),5344,0,1108180,0.0508,0
+(intros; nlinarith),7552,0,676790,0.0310,0
+decide,91958,47064,560556,0.0257,183247
+(intros; linarith),12533,3,497313,0.0228,3218
+(intros; decide),12671,40,243333,0.0112,9955
+(intros; subst_vars; (rename_i x; cases x <;> omega)),7558,0,73496,0.0034,0
+(intros; unfold D trivial),5346,0,54747,0.0025,0
+(intros; omega),5072,21,49629,0.0023,657
+(intros; positivity),4974,0,22427,0.0010,0
+(intros; subst_vars; omega),7558,0,20761,0.0010,0
+(intros; subst_vars; contradiction),7558,0,18667,0.0009,0
+(intros; unfold D constructor),5339,0,7662,0.0004,0
+(intros; unfold D decide),5346,0,4919,0.0002,0
+(intros; constructor <;> trivial),52,0,307,0.0000,0
+(intros; constructor),52,0,100,0.0000,0

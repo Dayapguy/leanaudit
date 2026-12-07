@@ -1,0 +1,40 @@
+rows with test points: 69; with at least one point settled by Lean: 43
+any finding     before fix 7/43, after fix 7/43, cleared by the fix 5
+counterexample  before fix 4/43, after fix 6/43, cleared by the fix 2
+
+- compfiles:b5a3bcdf46:Imo2003P1.imo2003_p1  before: 1c/0d  after: 1c/0d
+    before: at S = ∅, A = ∅ Lean proves every hypothesis and refutes the conclusion `∃ t, ∀ (i j : Fin 100), i ≠ j → {x | ∃ x_1 ∈ ∅, x_1 + ↑(t i) = x} ≠ {x | ∃ x_1 ∈ ∅, x_1 + ↑(t j) = x}`
+    after:  at S = ∅, A = ∅ Lean proves every hypothesis and refutes the conclusion `∃ t, ∀ (i j : Fin 100), i ≠ j → Disjoint {x | ∃ x_1 ∈ ∅, x_1 + ↑(t i) = x} {x | ∃ x_1 ∈ ∅, x_1 + ↑(t j) = x}`
+- compfiles:328c10a983:Bulgaria1998P11.Thue's_lemma  before: 3c/0d  after: 3c/0d
+    before: at a = 0, m = -1 Lean proves every hypothesis and refutes the conclusion `∃ x y, 0 * x + y ≡ 0 [ZMOD -1] ∧ 0 < x ^ 2 ∧ x ^ 2 < -1 ∧ y ^ 2 ≤ -1`
+    before: at a = 2, m = -5 Lean proves every hypothesis and refutes the conclusion `∃ x y, 2 * x + y ≡ 0 [ZMOD -5] ∧ 0 < x ^ 2 ∧ x ^ 2 < -5 ∧ y ^ 2 ≤ -5`
+    after:  at a = 0, m = -1 Lean proves every hypothesis and refutes the conclusion `∃ x y, 0 * x + y ≡ 0 [ZMOD -1] ∧ 0 < x ^ 2 ∧ x ^ 2 ≤ -1 ∧ y ^ 2 ≤ -1`
+    after:  at a = 2, m = -5 Lean proves every hypothesis and refutes the conclusion `∃ x y, 2 * x + y ≡ 0 [ZMOD -5] ∧ 0 < x ^ 2 ∧ x ^ 2 ≤ -5 ∧ y ^ 2 ≤ -5`
+- compfiles:5ba67da613:Imo1985P4.imo1985_p4  before: 0c/0d  after: 1c/0d
+    after:  at M = (∅ : Finset ℕ) Lean proves every hypothesis and refutes the conclusion `∃ M' ⊆ ∅, M'.card = 4 ∧ ∃ k, M'.prod id = k ^ 4`
+- formal-conjectures:65be039e02:erdos_479  before: 4c/0d  after: 0c/0d
+    before: at k = 2 Lean proves every hypothesis and refutes the conclusion `{n | 2 * n % n = 2}.Infinite`
+    before: at k = 3 Lean proves every hypothesis and refutes the conclusion `{n | 2 * n % n = 3}.Infinite`
+- formal-conjectures:e255927a0a:Arxiv.id160908688.exists_pair_of_mem_Icc  before: 0c/0d  after: 1c/0d
+    after:  at n = 2, s = [![1,1,1], ![1,1,1], ![1,1,1], ![1,1,1], ![1,1,1]] Lean proves every hypothesis and refutes the conclusion `∃ a ∈ [![1, 1, 1], ![1, 1, 1], ![1, 1, 1], ![1, 1, 1], ![1, 1, 1]],
+  ∃ b ∈ [![1, 1, 1], ![1, 1, 1
+- formal-conjectures:a678b212d5:erdos_402.variants.equality  before: 0c/4d  after: 0c/0d
+    before: at A = {1, 2, 3} the claim applies (n=3, gcd 1. The largest ratio a/gcd(a,b) is 3/1=3 ≤ 3, so the hypotheses hold. A = {1,...,3}, an equality case.), but Lean refutes the hypothesis `4 ≤ {1, 2, 3}.card`, so the formal st
+    before: at A = {2, 3, 4, 6} the claim applies (n=4, gcd 1. The largest ratio is 4/gcd(4,3)=4 ≤ 4, so equality holds. This is the named exceptional set.), but Lean refutes the hypothesis `∀ (n : ℕ),
+  {2, 3, 4, 6} ≠ Finset.Icc 1 
+- formal-conjectures:7c0029313e:erdos_11  before: 0c/0d  after: 0c/1d
+    after:  at n = 1 the claim applies (1 is odd. 1 = k + 2^l forces k = 0 and 2^l = 1, but 0 is not squarefree. So the English claim fails at 1, and the formal statement excludes it with 1 < n.), but Lean refutes the hypothesis `1 
+- formal-conjectures:f25c23a676:Erdos828.erdos_828.variants.phi_dvd_self_iff_pow2_pow3  before: 0c/0d  after: 1c/4d
+    after:  at n = 0 Lean proves every hypothesis and refutes the conclusion `Nat.totient 0 ∣ 0 ↔ ∃ a > 0, ∃ b, 0 = 2 ^ a * 3 ^ b`
+    after:  at n = 6 the claim applies (φ(6) = 2 divides 6, and 6 = 2^1 * 3^1, so both sides hold. The formal hypothesis 1 > 6 is false, so Lean says nothing here.), but Lean refutes the hypothesis `1 > 6`, so the formal statement e
+- formal-conjectures:f8a0e4b90d:Erdos266.erdos_266  before: 1c/0d  after: 0c/0d
+    before: at a = fun n => 0 Lean proves every hypothesis and refutes the conclusion `¬(((∀ (n : ℕ), (fun n => 0) n ≥ 1) ∧ Summable fun x => 1 / ↑((fun n => 0) x)) →
+    ∃ t ≥ 1, Irrational (∑' (n : ℕ), 1 / (↑((fun n => 0) n) + ↑t)
+- formal-conjectures:ff51e6a91d:Erdos828.erdos_828.variants.phi_dvd_self_iff_pow2_pow3  before: 0c/4d  after: 0c/0d
+    before: at n = 2 the claim applies (φ(2)=1 divides 2, and 2 = 2^1*3^0, so both sides of the iff hold.), but Lean refutes the hypothesis `1 > 2`, so the formal statement excludes this case
+    before: at n = 5 the claim applies (φ(5)=4 does not divide 5, and 5 is not of the form 2^a*3^b, so both sides fail and the iff holds.), but Lean refutes the hypothesis `1 > 5`, so the formal statement excludes this case
+- putnambench:5e0b091f29:putnam_2022_a3  before: 0c/0d  after: 1c/0d
+    after:  at p = 7, f = 1 Lean proves every hypothesis and refutes the conclusion `1 ≡ 0 [MOD 5] ∨ 1 ≡ 2 [MOD 5]`
+- putnambench:1d20ba611f:putnam_2020_b5  before: 0c/2d  after: 0c/0d
+    before: at z = fun _ => (-1 : ℂ) the claim applies (Each |z_j| = 1 and z_j ≠ 1. The expression is 3 + 4 + (-1)^4 = 8, which is nonzero.), but Lean refutes the hypothesis `∀ (n : Fin 4), ‖(fun x => -1) n‖ < 1`, so the formal stat
+    before: at z = fun _ => Complex.I the claim applies (|i| = 1 and i ≠ 1. The expression is 3 - 4i + i^4 = 4 - 4i, which is nonzero.), but Lean refutes the hypothesis `∀ (n : Fin 4), ‖(fun x => Complex.I) n‖ < 1`, so the formal st

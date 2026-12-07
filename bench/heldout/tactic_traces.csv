@@ -1,0 +1,39 @@
+check,tactic,attempts,closes,unique,ms,max_win_hb,max_win_ms
+-,decide,5044,779,779,14017,1285573,202
+defs,(intros; simp [ D ]),206,4,0,28196,4896,2
+defs,(intros; constructor),1,1,0,2,1500,2
+defs,(intros; constructor <;> trivial),1,1,0,0,1609,0
+defs,(intros; unfold D trivial),206,3,0,995,5927,1
+defs,(intros; unfold D decide),206,3,0,117,1709,1
+defs,(intros; simp_all [ D ]),206,5,1,31795,15482,4
+defs,(intros; unfold D simp),205,4,0,27003,4446,0
+defs,(intros; unfold D constructor),205,3,0,141,1129,1
+refutation,(intros; decide),453,1,0,2168,45326,9
+refutation,(intros; subst_vars; omega),453,0,0,732,0,0
+refutation,(intros; subst_vars; contradiction),453,0,0,685,0,0
+refutation,(intros; subst_vars; (rename_i x; cases x <;> omega)),453,0,0,1213,0,0
+refutation,(intros; simp_all),453,4,1,145988,274775,30
+refutation,(intros; grind),453,4,2,79943,1161042,139
+refutation,(intros; linarith),386,1,0,11026,471357,126
+refutation,(intros; nlinarith),386,1,0,23006,797211,200
+refutation,(intros; norm_num at *),386,2,0,131618,193349,38
+trivial,(intros; decide),462,9,1,2068,70126,12
+trivial,(intros; omega),462,19,0,3131,776506,153
+trivial,(intros; simp_all),462,38,0,94970,190592,23
+trivial,(intros; grind),458,51,6,71211,1399905,354
+trivial,(intros; norm_num),385,1,0,73962,44220,18
+trivial,(intros; linarith),384,0,0,9811,0,0
+trivial,(intros; positivity),384,0,0,832,0,0
+vacuity,(intros; decide),311,0,0,211,0,0
+vacuity,(intros; subst_vars; omega),311,3,0,333,284426,57
+vacuity,(intros; subst_vars; contradiction),311,1,0,529,1507,0
+vacuity,(intros; subst_vars; (rename_i x; cases x <;> omega)),311,3,2,586,33972,7
+vacuity,(intros; simp_all),311,0,0,20755,0,0
+vacuity,(intros; grind),311,5,0,22492,597405,117
+vacuity,(intros; linarith),250,0,0,6487,0,0
+vacuity,(intros; nlinarith),250,0,0,13435,0,0
+vacuity,(intros; norm_num at *),250,1,0,15451,156537,33
+vacuityKind,(intros; subst_vars; contradiction),1,1,1,0,1436,0
+vacuityKind,(intros; subst_vars; (rename_i x; cases x <;> omega)),2,1,1,8,32616,7
+vacuityKind,(intros; subst_vars; omega),3,0,0,0,0,0
+vacuityKind,(intros; norm_num at *),1,0,0,1,0,0

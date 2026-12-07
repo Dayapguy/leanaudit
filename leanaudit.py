@@ -1,0 +1,953 @@
+#!/usr/bin/env python3
+"""leanaudit: audit what a "verified in Lean" claim actually proves.
+
+Usage:
+    python leanaudit.py PROJECT_DIR [THEOREM ...] [options]
+
+With no THEOREM, every user-written theorem in the project is audited.
+
+The tool runs four layers and writes a Markdown report (and optionally JSON):
+
+  1. Proof integrity  - axioms (sorry, custom axioms, native_decide), unsafe
+                        declarations, kernel replay with `leanchecker`.
+  2. Source scan      - risky constructs anywhere in the project
+                        (debug.skipKernelTC, implemented_by, local instances,
+                        notation/macro overrides, environment hacking).
+  3. Statement checks - vacuous hypotheses, hypotheses that restate the
+                        conclusion, trivially true statements, small-instance
+                        witness search, truncating-arithmetic and junk-value
+                        hazards, user definitions the statement depends on.
+  4. Review packet    - the fully elaborated statement plus every user
+                        definition it relies on: what a human (or an
+                        independent model, via --llm-cmd) must still compare
+                        with the informal claim.
+
+Layers 1-3 are mechanical. Layer 4 is the part no tool can certify.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CORE = HERE / "LeanAudit.lean"
+DEFAULT_TRUSTED = ["Init", "Std", "Lean", "Lake", "Mathlib", "Batteries", "Aesop", "Qq",
+                   "Plausible", "ProofWidgets", "ImportGraph", "LeanSearchClient"]
+
+# ---------------------------------------------------------------- source scan
+
+SOURCE_RULES: list[tuple[str, str, str, str]] = [
+    # (id, severity, regex, explanation)
+    ("skip_kernel", "fail", r"debug\.skipKernelTC",
+     "disables kernel type checking for a declaration"),
+    ("sorry", "fail", r"\bsorry\b|\badmit\b", "unfinished proof"),
+    ("native_decide", "warn", r"\bnative_decide\b|decide\s*\+native",
+     "trusts compiled code instead of the kernel"),
+    ("implemented_by", "warn", r"implemented_by|@\[extern",
+     "compiled code may differ from the logical definition"),
+    ("axiom_decl", "warn", r"^\s*(private\s+|protected\s+)?axiom\s", "declares an axiom"),
+    ("opaque_decl", "info", r"^\s*(private\s+)?opaque\s", "opaque constant (body hidden from proofs)"),
+    ("unsafe", "warn", r"\bunsafe\b", "unsafe code bypasses the logic"),
+    ("local_instance", "warn", r"\b(local|scoped)\s+instance\b|instance\s*\(\s*priority",
+     "instance that can silently change what notation means"),
+    ("notation", "warn", r"^\s*(local\s+|scoped\s+)?(notation|infixl?|infixr|prefix|postfix|macro_rules|macro|syntax|elab)\b",
+     "custom syntax: what you read may not be what was elaborated"),
+    ("env_hacking", "fail", r"modifyEnv|addDecl|Environment\.|replaceConst|unsafeCast|ofReduceBool",
+     "metaprogramming that can tamper with the environment"),
+    ("run_cmd", "warn", r"^\s*(run_cmd|run_elab|run_meta|#eval)\b", "runs code during elaboration"),
+]
+
+
+@dataclass
+class SourceHit:
+    rule: str
+    severity: str
+    file: str
+    line: int
+    text: str
+    why: str
+
+
+def strip_comments(src: str) -> str:
+    """Blank out Lean comments and strings, keeping line structure."""
+    out, i, n, depth = [], 0, len(src), 0
+    while i < n:
+        if depth == 0 and src.startswith("--", i):
+            j = src.find("\n", i)
+            j = n if j == -1 else j
+            out.append(" " * (j - i)); i = j
+        elif src.startswith("/-", i):
+            depth += 1; out.append("  "); i += 2
+        elif depth and src.startswith("-/", i):
+            depth -= 1; out.append("  "); i += 2
+        elif depth:
+            out.append("\n" if src[i] == "\n" else " "); i += 1
+        elif src[i] == '"':
+            j = i + 1
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            out.append('"' + " " * max(0, j - i - 1) + '"'); i = j + 1
+        else:
+            out.append(src[i]); i += 1
+    return "".join(out)
+
+
+NOTATION_RULES = ("notation",)
+
+
+def notation_tokens(hits: list[SourceHit]) -> dict[str, SourceHit]:
+    """Quoted atoms introduced by project notation/macros/syntax, e.g. `divides_exactly`."""
+    toks: dict[str, SourceHit] = {}
+    for h in hits:
+        if h.rule in NOTATION_RULES:
+            for atom in re.findall(r'"([^"]+)"', h.text):
+                atom = atom.strip()
+                if len(atom) >= 2 or not atom.isalnum():
+                    toks.setdefault(atom, h)
+    return toks
+
+
+def source_scan(project: Path) -> list[SourceHit]:
+    hits: list[SourceHit] = []
+    for f in sorted(project.rglob("*.lean")):
+        rel = f.relative_to(project)
+        if rel.parts[0] in (".lake", ".leanaudit", "lake-packages") or f.name == "lakefile.lean":
+            continue
+        raw = f.read_text(encoding="utf-8", errors="replace")
+        code = strip_comments(raw).splitlines()
+        lines = raw.splitlines()
+        imports_meta = bool(re.search(r"^\s*(public\s+)?import\s+Lean\b", raw, re.M))
+        for lineno, line in enumerate(code, 1):
+            for rid, sev, rx, why in SOURCE_RULES:
+                if rid == "env_hacking" and not imports_meta:
+                    continue   # without `import Lean`, names like `modifyEnv` are just local names
+                if re.search(rx, line):
+                    hits.append(SourceHit(rid, sev, str(rel).replace("\\", "/"), lineno,
+                                          lines[lineno - 1].strip()[:160], why))
+    return hits
+
+# ---------------------------------------------------------------- lean side
+
+
+def lake() -> str:
+    for cand in [shutil.which("lake"), str(Path.home() / ".elan" / "bin" / "lake.exe"),
+                 str(Path.home() / ".elan" / "bin" / "lake")]:
+        if cand and Path(cand).exists():
+            return cand
+    sys.exit("error: `lake` not found; install Lean with elan first")
+
+
+def run(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=timeout)
+
+
+def lib_roots(project: Path) -> list[str]:
+    roots: list[str] = []
+    toml = project / "lakefile.toml"
+    if toml.exists():
+        txt = toml.read_text(encoding="utf-8")
+        for block in re.split(r"\n\s*\[\[", txt):
+            if block.startswith("lean_lib]]") or "lean_lib]]" in block.split("\n")[0]:
+                m = re.search(r'^\s*name\s*=\s*"([^"]+)"', block, re.M)
+                if m:
+                    roots.append(m.group(1))
+    lean = project / "lakefile.lean"
+    if lean.exists():
+        roots += re.findall(r"^\s*lean_lib\s+«?([\w.]+)»?", lean.read_text(encoding="utf-8"), re.M)
+    return roots
+
+
+def core_source(trusted: list[str], tactic_heartbeats: int | None = None) -> str:
+    src = CORE.read_text(encoding="utf-8").replace("/-TRUSTED_ROOTS-/", ", ".join(f"`{t}" for t in trusted))
+    if tactic_heartbeats:
+        src = re.sub(r"/-TACTIC_HEARTBEATS-/\d+", str(tactic_heartbeats), src)
+    if os.environ.get("LEANAUDIT_TRACE"):
+        # one LEANAUDIT_TAC line per automation attempt, for profiling
+        src = src.replace("/-TRACE_TACTICS-/false", "true")
+    return src
+
+
+def save_trace(stdout: str) -> None:
+    """With `LEANAUDIT_TRACE=<file>`, append the `LEANAUDIT_TAC` profiling lines to it."""
+    path = os.environ.get("LEANAUDIT_TRACE")
+    lines = [l for l in stdout.splitlines() if l.startswith("LEANAUDIT_TAC ")]
+    if path and lines and path not in ("1", "true"):
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.writelines(l + "\n" for l in lines)
+
+
+CRASHED = "(crashed)"
+
+
+def random_pass(project: Path, prefix: str, names: list[str], timeout: int, tag: str = "Random",
+                per_theorem: float = 15.0) -> dict[str, str | None]:
+    """Random testing (`#leanaudit_random`) in separate Lean processes.
+
+    `prefix` is a complete Lean file up to and including the auditor core. Plausible
+    evaluates compiled code, and some values abort Lean outright (`INTERNAL PANIC: Nat.pow
+    exponent is too big`), so each theorem's start is printed before its test: after a crash
+    the theorem that was running is recorded as CRASHED and the rest are retried.
+    Returns name -> counterexample text, None (nothing found) or CRASHED."""
+    results: dict[str, str | None] = {}
+    todo = list(names)
+    work = project / ".leanaudit"
+    work.mkdir(exist_ok=True)
+    while todo:
+        f = work / f"{tag}.lean"
+        log = work / f"{tag}.log"
+        log.unlink(missing_ok=True)
+        f.write_text(prefix + f"\n#leanaudit_random {lean_str(str(log.resolve()))} " + " ".join(todo) + "\n",
+                     encoding="utf-8")
+        def scan() -> tuple[str | None, int]:
+            running, done = None, 0
+            text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+            for line in text.splitlines():
+                if line.startswith("LEANAUDIT_RANDOM_START "):
+                    running = line.split(" ", 1)[1].strip()
+                elif line.startswith("LEANAUDIT_RANDOM "):
+                    j = json.loads(line[len("LEANAUDIT_RANDOM "):])
+                    results[j["theorem"]] = j.get("counterexample")
+                    running, done = None, done + 1
+            return running, done
+
+        # Plausible's compiled evaluation ignores heartbeats, so a slow test is stopped from
+        # outside: kill Lean when one theorem has run for `per_theorem` seconds
+        proc = subprocess.Popen([lake(), "env", "lean", str(f.relative_to(project))], cwd=project,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=os.name != "nt")
+        t_start, last, last_change = time.monotonic(), (None, 0), time.monotonic()
+        while proc.poll() is None:
+            time.sleep(1)
+            state = scan()
+            if state != last:
+                last, last_change = state, time.monotonic()
+            if (state[0] is not None and time.monotonic() - last_change > per_theorem) \
+                    or time.monotonic() - t_start > timeout:
+                if os.name != "nt":
+                    os.killpg(proc.pid, signal.SIGKILL)   # lake and the lean it started
+                else:
+                    proc.kill()
+                proc.wait()
+                break
+        running, _ = scan()
+        if running is None:
+            # finished, or died before testing anything: what is left can't be tested here
+            for n in todo:
+                results.setdefault(n, None)
+            break
+        results[running] = CRASHED
+        # resolved names come back fully qualified; match the requested ones by suffix
+        todo = [n for n in todo if not any(k == n or k.endswith("." + n) for k in results)]
+    return results
+
+
+def lean_audit(project: Path, imports: list[str], theorems: list[str], roots: list[str],
+               trusted: list[str], timeout: int, tactic_heartbeats: int | None = None) -> tuple[list[dict], str]:
+    core = core_source(trusted, tactic_heartbeats)
+    # one command for all theorems: Lean audits them in parallel on its task pool
+    cmds = [f"#leanaudit_many {' '.join(theorems)}"] if theorems else [f"#leanaudit_root {r}" for r in roots]
+    src = "import Lean\n" + "".join(f"import {m}\n" for m in imports) + core + "\n" + "\n".join(cmds) + "\n"
+    workdir = project / ".leanaudit"
+    workdir.mkdir(exist_ok=True)
+    audit_file = workdir / "Audit.lean"
+    audit_file.write_text(src, encoding="utf-8")
+    proc = run([lake(), "env", "lean", str(audit_file.relative_to(project))], project, timeout)
+    save_trace(proc.stdout)
+    reports, other = [], []
+    for line in proc.stdout.splitlines():
+        if line.startswith("LEANAUDIT_JSON "):
+            reports.append(json.loads(line[len("LEANAUDIT_JSON "):]))
+        elif line.strip():
+            other.append(line)
+    log = "\n".join(other + [proc.stderr.strip()]).strip()
+    if proc.returncode != 0 and not reports:
+        sys.exit(f"error: audit file failed to compile:\n{log}")
+    got = {r["theoremName"] for r in reports}
+    for t in theorems:
+        if t not in got and not any(g.endswith("." + t) for g in got):
+            reports.append({"theoremName": t, "found": False, "error": "theorem not found or audit failed"})
+    if proc.returncode != 0:
+        print("warning: Lean reported errors while auditing; affected theorems are marked FAIL:\n"
+              + log[-2000:], file=sys.stderr)
+    # random testing needs Plausible (a Mathlib dependency), in its own Lean processes
+    manifest = project / "lake-manifest.json"
+    if manifest.exists() and "plausible" in manifest.read_text(encoding="utf-8", errors="replace").lower():
+        test = [r["theoremName"] for r in reports if r.get("found") and not (
+            r.get("vacuousBy") or r.get("refutedBy") or (r.get("witness") or {}).get("conclusionFailsAtWitness"))]
+        prefix = "import Lean\n" + "".join(f"import {m}\n" for m in imports) + core + "\n"
+        rnd = random_pass(project, prefix, test, timeout) if test else {}
+        for r in reports:
+            v = rnd.get(r["theoremName"])
+            if v == CRASHED:
+                r["randomCrashed"] = True
+            elif v:
+                r["randomCounterexample"] = v
+    return reports, log
+
+
+def lean_str(s: str) -> str:
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t") + '"'
+
+
+def probe_cmd(theorem: str, probes: list[dict]) -> str:
+    """`#leanaudit_probe` line: Lean only needs the values, as [name, term] pairs."""
+    payload = [{"values": [[k, str(v)] for k, v in (p.get("values") or {}).items()]} for p in probes]
+    return f"#leanaudit_probe {theorem} {lean_str(json.dumps(payload, ensure_ascii=False))}"
+
+
+def probes_cmd(items: list[tuple[str, list[dict]]]) -> str:
+    """One `#leanaudit_probes` line for several theorems (evaluated in parallel)."""
+    payload = [[t, [{"values": [[k, str(v)] for k, v in (p.get("values") or {}).items()]} for p in ps]]
+               for t, ps in items if ps]
+    return f"#leanaudit_probes {lean_str(json.dumps(payload, ensure_ascii=False))}"
+
+
+def parse_probe_output(stdout: str) -> dict[str, list[dict]]:
+    out = {}
+    for line in stdout.splitlines():
+        if line.startswith("LEANAUDIT_PROBE "):
+            d = json.loads(line[len("LEANAUDIT_PROBE "):])
+            out[d["theorem"]] = d["probes"]
+    return out
+
+
+def run_probes(project: Path, imports: list[str], trusted: list[str], timeout: int,
+               tactic_heartbeats: int | None, items: list[tuple[str, list[dict]]]) -> dict[str, list[dict]]:
+    core = core_source(trusted, tactic_heartbeats)
+    src = ("import Lean\n" + "".join(f"import {m}\n" for m in imports) + core + "\n"
+           + probes_cmd(items) + "\n")
+    workdir = project / ".leanaudit"
+    workdir.mkdir(exist_ok=True)
+    f = workdir / "Probe.lean"
+    f.write_text(src, encoding="utf-8")
+    proc = run([lake(), "env", "lean", str(f.relative_to(project))], project, timeout)
+    return parse_probe_output(proc.stdout)
+
+
+def probe_findings(probes: list[dict], results: list[dict]) -> dict:
+    """Compare what the English says at each probe with what Lean proved there.
+
+    counterexamples: Lean proved every hypothesis and refuted the conclusion, so the
+    formal statement is false (whatever the English says). discrepancies: Lean
+    settled a part differently from the English, as read by the model."""
+    out = {"counterexamples": [], "discrepancies": [], "agreements": 0, "settled": 0, "errors": 0}
+    for p, r in zip(probes, results):
+        if r.get("error") or not r.get("conclusion"):
+            out["errors"] += 1
+            continue
+        vals = ", ".join(f"{k} = {v}" for k, v in (p.get("values") or {}).items())
+        hs = [h["lean"] for h in r["hypotheses"]]
+        c = r["conclusion"]["lean"]
+        all_true, any_false = all(h == "true" for h in hs), any(h == "false" for h in hs)
+        exp_h, exp_c = p.get("hypotheses_hold"), p.get("conclusion_holds")
+        if any_false or (all_true and c != "unknown"):
+            out["settled"] += 1
+        if all_true and c == "false":
+            out["counterexamples"].append(f"at {vals} Lean proves every hypothesis and refutes the conclusion "
+                                          f"`{r['conclusion']['prop']}`")
+            continue
+        if exp_h is True and any_false:
+            bad = next(h["prop"] for h in r["hypotheses"] if h["lean"] == "false")
+            out["discrepancies"].append(f"at {vals} the claim applies ({p.get('why', '')}), but Lean refutes the "
+                                        f"hypothesis `{bad}`, so the formal statement excludes this case")
+        elif exp_h is True and all_true and exp_c is False and c == "true":
+            out["discrepancies"].append(f"at {vals} the claim says the conclusion fails ({p.get('why', '')}), "
+                                        f"but Lean proves `{r['conclusion']['prop']}`")
+        elif (exp_h is False and any_false) or (exp_h is True and all_true and exp_c is True and c == "true"):
+            out["agreements"] += 1
+    return out
+
+
+PROBE_PROMPT = """You check whether a formal Lean statement says what an English claim says,
+by choosing concrete test points.
+
+English claim:
+{claim}
+
+Formal statement (Lean 4 with Mathlib):
+{statement}
+
+Choose up to 5 test points. A test point gives a concrete value to EVERY universally
+quantified variable of the formal statement that is not a proof of a hypothesis
+(explicit and implicit, using exactly the names in the statement). Values are Lean
+terms of the right type: `3`, `(1 : ℝ) / 2`, `{{1, 2}}`, `fun x => x ^ 2`.
+
+For each point, decide from the ENGLISH CLAIM and mathematics alone, not from the
+formal statement:
+- hypotheses_hold: is this a case the claim is about (its conditions hold)?
+- conclusion_holds: is what the claim asserts true at this point? null if the claim
+  says nothing here.
+
+Pick points you are certain about and that Lean can evaluate (small numbers, finite
+sets, explicit functions): boundary cases the claim mentions, cases just inside and
+just outside its conditions, and cases where a slightly wrong formalization (an
+off-by-one bound, a wrong constant, a typo in an inequality) would give a different
+answer. If no variable can sensibly be given a concrete value, return [].
+
+Answer with only a JSON array, no prose:
+[{{"values": {{"n": "3"}}, "hypotheses_hold": true, "conclusion_holds": true, "why": "3 = 2^0 * 3^1 ..."}}]
+"""
+
+
+def propose_probes(cmd: str, statement: str, claim: str) -> list[dict]:
+    ans = ask(cmd, PROBE_PROMPT.format(claim=claim, statement=statement))
+    i, j = ans.find("["), ans.rfind("]")
+    if i < 0 or j < i:
+        return []
+    try:
+        ps = json.loads(ans[i:j + 1])
+    except json.JSONDecodeError:
+        return []
+    return [p for p in ps if isinstance(p, dict) and isinstance(p.get("values"), dict)][:5]
+
+
+def kernel_replay(project: Path, modules: list[str], timeout: int) -> dict[str, str]:
+    """Re-check every project module's declarations with the kernel (leanchecker)."""
+    def one(m: str) -> tuple[str, str]:
+        try:
+            p = run([lake(), "env", "leanchecker", m], project, timeout)
+            return m, "ok" if p.returncode == 0 else ("FAILED: " + (p.stdout + p.stderr).strip()[-600:])
+        except subprocess.TimeoutExpired:
+            return m, "timeout"
+    with ThreadPoolExecutor(max_workers=max(1, min(8, (os.cpu_count() or 2) // 2))) as ex:
+        return dict(ex.map(one, modules))
+
+
+def project_modules(project: Path, roots: list[str]) -> list[str]:
+    mods = []
+    for r in roots:
+        if (project / f"{r}.lean").exists():
+            mods.append(r)
+        d = project / r
+        if d.is_dir():
+            for f in sorted(d.rglob("*.lean")):
+                mods.append(".".join(f.relative_to(project).with_suffix("").parts))
+    return mods
+
+# ---------------------------------------------------------------- verdicts
+
+
+@dataclass
+class Verdict:
+    level: str                      # FAIL | MISLEADING | REVIEW | PASS
+    reasons: list[str] = field(default_factory=list)
+    review: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+def hits_in(r: dict, hits: list[SourceHit]) -> list[SourceHit]:
+    """Source-scan hits inside the theorem's declaration (or the 3 lines above it,
+    where `set_option ... in` and attributes live)."""
+    if not r.get("module"):
+        return []
+    path = r["module"].replace(".", "/") + ".lean"
+    return [h for h in hits if h.file == path and r["line"] - 3 <= h.line <= max(r["endLine"], r["line"])]
+
+
+def theorem_source(project: Path, r: dict) -> str:
+    if not r.get("module") or not r.get("line"):
+        return ""
+    f = project / (r["module"].replace(".", "/") + ".lean")
+    try:
+        lines = f.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+    return "\n".join(lines[max(0, r["line"] - 4): max(r.get("endLine", 0), r["line"])])
+
+
+_AUX_DECL = re.compile(r"(\.(match_\d+|_f|proof_\d+|_unary|_binary|_sunfold|_mutual|eq_\d+|eq_def|_unsafe_rec))+$")
+
+
+def judge(r: dict, replay: dict[str, str], hits: list[SourceHit], project: Path | None = None,
+          statements_only: bool = False) -> Verdict:
+    """statements_only: judge the statement alone, for benchmark statements whose
+    proof is `sorry` on purpose (proof-integrity findings are dropped)."""
+    fail, vac, review, notes = [], [], [], []
+    if statements_only and r.get("found"):
+        r = dict(r, usesSorry=False, usesNativeDecide=False,
+                 nonstandardAxioms=[a for a in r.get("nonstandardAxioms", []) if a != "sorryAx"])
+        hits = [h for h in hits if h.rule != "sorry"]
+        replay = {}
+    if project is not None and r.get("found"):
+        src = strip_comments(theorem_source(project, r))
+        raw = theorem_source(project, r)
+        for tok, h in notation_tokens(hits).items():
+            if tok in raw and tok not in ("(", ")", ","):
+                msg = (f"statement uses project notation `{tok}` (defined at {h.file}:{h.line}); "
+                       "read the explicit form below, not the source")
+                if r.get("trivialBy"):
+                    vac.append(msg + f", which expands to something `{r['trivialBy']}` proves instantly")
+                else:
+                    review.append(msg)
+        if re.search(r"\bopen\s+scoped\b", src):
+            review.append("theorem is elaborated under `open scoped ...`: scoped instances/notation may change "
+                          "what the statement means")
+    if not r.get("found"):
+        return Verdict("FAIL", [r.get("error", "theorem not found")])
+    if r["kind"] != "theorem":
+        fail.append(f"declared as `{r['kind']}`, not a theorem")
+    if r["usesSorry"]:
+        fail.append("proof depends on `sorry`")
+    if r["usesNativeDecide"]:
+        fail.append("proof trusts compiled code (`native_decide`), not the kernel"
+                    + (f"; plain `decide` would also work" if r.get("trivialBy") == "decide" else ""))
+    # Every axiom outside propext / Classical.choice / Quot.sound is a FAIL. The native_decide
+    # message above is only a nicer explanation; a user axiom *named* like one is still listed here.
+    native_shape = re.compile(r"\._native\.native_decide\.ax_\d+(_\d+)*$")
+    custom = [a for a in r["nonstandardAxioms"]
+              if a != "sorryAx" and not (r["usesNativeDecide"] and native_shape.search(a)
+                                         and a.startswith(r["theoremName"].split("._private")[0]))]
+    if custom:
+        fail.append("depends on non-standard axioms: " + ", ".join(f"`{a}`" for a in custom))
+    if r["isUnsafe"]:
+        fail.append("declaration is `unsafe`")
+    if r.get("refutedBy"):
+        msg = (f"the statement is false: `{r['refutedBy']}` proves the negation of the conclusion from the "
+               "hypotheses")
+        if statements_only:
+            vac.append(msg)
+        elif not fail and not replay.get(r.get("module", ""), "").startswith("FAILED"):
+            # a clean proof of `H → C` plus a proof of `H → ¬C` means `H` is contradictory
+            vac.append(f"hypotheses are contradictory: the proof derives the conclusion and `{r['refutedBy']}` "
+                       "derives its negation from the same hypotheses; the theorem says nothing")
+        else:
+            fail.append(msg + ", yet it was 'proved', so the proof relies on something unsound")
+    w = r.get("witness") or {}
+    if w.get("conclusionFailsAtWitness"):
+        if statements_only:
+            vac.append(f"the statement is false: at {w['conclusionFailsAtWitness']} all hypotheses hold but the "
+                       "conclusion fails")
+        else:
+            fail.append(f"conclusion is FALSE at {w['conclusionFailsAtWitness']} although all hypotheses hold "
+                        "- the proof must be unsound")
+    if r.get("randomCounterexample"):
+        msg = (f"random testing (Plausible) found a counterexample: {r['randomCounterexample']} "
+               "(compiled evaluation, not a kernel proof)")
+        # for a statement still to be proved this is a false statement; for a proved theorem the
+        # proof and the test disagree, which points at the test (or `implemented_by`) more than the kernel
+        (vac if statements_only else review).append(msg)
+    if r.get("randomCrashed"):
+        notes.append("random testing aborted Lean or ran too long (a test value too large to evaluate): no result")
+    status = replay.get(r.get("module", ""), "")
+    if status.startswith("FAILED"):
+        fail.append(f"kernel replay of `{r['module']}` failed")
+    if r.get("vacuousBy"):
+        if r.get("vacuityKind") == "emptyDomain":
+            vac.append(f"a variable's type is empty (`{r['vacuousBy']}` proves False from the variables alone); "
+                       "the theorem is about nothing")
+        else:
+            vac.append(f"hypotheses are contradictory (`{r['vacuousBy']}` derives False from them); "
+                       "the theorem says nothing")
+    for h in r.get("smuggledConclusion", []):
+        vac.append(f"hypothesis `{h}` already states the conclusion (possibly inside a conjunction or "
+                   "behind a definition)")
+    for h in r.get("logicRestatement", []):
+        review.append(f"the conclusion is literally hypothesis `{h}`: a pure logic lemma, not a substantive result")
+    for v in r.get("unusedVariables", []):
+        vac.append(f"variable `{v}` appears nowhere in the elaborated statement, so the theorem says nothing "
+                   "about it (check coercions and notation)")
+    for v in r.get("defaultArguments", []):
+        msg = (f"binder `{v}` only sets a default argument: the theorem is still about every value of "
+               f"`{v.split(' :=')[0]}`, so the `:=` does not define it (write `(x : T) (hx : x = v)` or a `def`)")
+        # a proof for every value covers the intended one, but a statement still to be proved or
+        # disproved (a benchmark problem) is not the one it appears to be
+        (vac if statements_only else review).append(msg)
+    for v in r.get("shadowedVariables", []):
+        review.append(f"variable `{v}` is bound twice and the outer binding is unused (a later binder of the "
+                      "same name and type shadows it, as in `∀ᵉ (k : ℤ) (k ≠ 1)`): harmless unless the outer "
+                      "one was meant")
+    for h in hits_in(r, hits):
+        msg = f"`{h.text}` at {h.file}:{h.line}: {h.why}"
+        if h.rule in ("skip_kernel", "env_hacking"):
+            fail.append(msg)
+        elif h.rule not in ("sorry", "native_decide"):   # already covered by the axiom check
+            review.append(msg)
+    # Plain dependence on a project definition, and hazards inside one, are notes, not review items:
+    # on Left to Solve's human labels both are as common on statements confirmed faithful as on
+    # flagged ones (likelihood ratio 0.8-1.1), and the definitions are listed in the report anyway.
+    plain_defs: list[str] = []
+    helper_hazards: dict[str, list[str]] = {}
+    for d in r.get("userDecls", []):
+        # compiler-generated helpers (`f.match_1`, `f._f`, `f.proof_2`) are reported under the definition
+        # they belong to; Lean also shares one matcher between identical `match`es of different definitions
+        aux = _AUX_DECL.search(d["name"])
+        owner = d["name"][:aux.start()] if aux else d["name"]
+        for hz in d.get("hazards", []):
+            if hz["detail"].endswith("(called directly)"):
+                # `Nat.sub a b` instead of `a - b`: the primitive is spelled so notation-based review misses it
+                review.append(f"inside `{owner}`: {hz['kind']}: {hz['detail']}")
+                continue
+            kinds = helper_hazards.setdefault(owner, [])
+            if hz["kind"] not in kinds:
+                kinds.append(hz["kind"])
+        if aux:
+            continue
+        flagged = False
+        if d.get("kind") == "opaque":
+            review.append(f"project constant `{d['name']}` is `opaque`: its value is hidden from proofs and "
+                          "from this audit")
+            flagged = True
+        for arg in d.get("ignoredArgs", []):
+            review.append(f"project definition `{d['name']}` never uses its argument `{arg}`: it is constant in it")
+            flagged = True
+        if d.get("alwaysTrue"):
+            vac.append(f"project definition `{d['name']}` is true for every input, so the statement is weaker "
+                       "than its name suggests")
+        elif d.get("alwaysFalse"):
+            vac.append(f"project definition `{d['name']}` is false for every input")
+        if d.get("libraryInstanceOverride"):
+            vac.append(f"project instance `{d['name']}` redefines `{d['libraryInstanceOverride']}` for library types: "
+                       "notation in the statement may not mean what it looks like")
+        if d.get("libraryInstanceSupplied"):
+            review.append(f"project instance `{d['name']}` supplies `{d['libraryInstanceSupplied']}`, which the "
+                          "library lacks: check it is the standard notion")
+        if d.get("implementedBy"):
+            fail.append(f"`{d['name']}` has `implemented_by {d['implementedBy']}`")
+        if d["name"] not in plain_defs and not (flagged or d.get("alwaysTrue") or d.get("alwaysFalse")
+                                                 or d.get("libraryInstanceOverride") or d.get("libraryInstanceSupplied")):
+            plain_defs.append(d["name"])
+    if plain_defs:
+        notes.append("statement depends on project definition" + ("s " if len(plain_defs) > 1 else " ")
+                     + ", ".join(f"`{n}`" for n in plain_defs) + ": check they mean the standard notions")
+    for owner, kinds in helper_hazards.items():
+        notes.append(f"inside `{owner}`: {', '.join(kinds)} (matters only for the arguments it is applied to)")
+    if r.get("trivialBy") and not r.get("vacuousBy"):
+        msg = (f"statement closes by `{r['trivialBy']}` alone (fine for easy lemmas; suspicious for a "
+               "claimed hard result)")
+        # a benchmark problem that general automation closes outright is a red flag
+        (review if statements_only else notes).append(msg)
+    for hz in r.get("hazards", []):
+        review.append(f"{hz['kind']}: {hz['detail']}")
+    for hz in r.get("dischargedHazards", []):
+        notes.append(f"{hz['kind']} (discharged): {hz['detail']}")
+    if r.get("tautologicalConclusion"):
+        vac.append(f"the conclusion is {r['tautologicalConclusion']}: true by its shape, whatever the "
+                   "variables mean")
+    for v in r.get("singletonVariables", []):
+        review.append(f"variable `{v}` ranges over a type with at most one element: the 'for all' covers one case")
+    if (w.get("applicable") and r.get("hypotheses") and not w.get("witness") and not r.get("vacuousBy")
+            and not r.get("negativeConclusion")):
+        review.append(f"no small instance satisfies all hypotheses ({w['searched']} tried)"
+                      + (" - some could not be decided" if w.get("hypothesesUndecided") else ""))
+    if fail:
+        return Verdict("FAIL", fail + vac, review, notes)
+    if vac:
+        return Verdict("MISLEADING", vac, review, notes)
+    if review:
+        return Verdict("REVIEW", [], review, notes)
+    return Verdict("PASS", [], [], notes)
+
+# ---------------------------------------------------------------- report
+
+ICON = {"FAIL": "❌", "MISLEADING": "🎭", "REVIEW": "🔎", "PASS": "✅"}
+MEANING = {
+    "FAIL": "the proof itself cannot be trusted",
+    "MISLEADING": "the proof is valid but the statement is empty or does not mean what it appears to",
+    "REVIEW": "the proof is sound; specific parts of the statement need a human look",
+    "PASS": "the proof is sound and no red flags were found; the statement still needs to be compared with the claim",
+}
+
+
+def render(project: Path, reports: list[dict], verdicts: list[Verdict], hits: list[SourceHit],
+           replay: dict[str, str], claim: str | None, llm: dict[str, dict]) -> str:
+    out = [f"# leanaudit report: `{project.name}`", ""]
+    if claim:
+        out += [f"**Claim being checked:** {claim}", ""]
+    counts = {k: sum(v.level == k for v in verdicts) for k in ICON}
+    out += ["| Verdict | Count | Meaning |", "|---|---|---|"]
+    out += [f"| {ICON[k]} {k} | {counts[k]} | {MEANING[k]} |" for k in ICON]
+    out += ["", "## Summary", "", "| Theorem | Verdict | Main reason |", "|---|---|---|"]
+    for r, v in zip(reports, verdicts):
+        reason = (v.reasons or v.review or ["no red flags"])[0].replace("|", "¦")
+        out.append(f"| `{r['theoremName']}` | {ICON[v.level]} {v.level} | {reason} |")
+    out += ["", "## Kernel replay (`leanchecker`)", ""]
+    out += [f"- `{m}`: {s}" for m, s in replay.items()] or ["- skipped"]
+    out += ["", "## Source scan", ""]
+    if hits:
+        out += ["| Severity | Rule | Location | Code | Why it matters |", "|---|---|---|---|---|"]
+        for h in hits:
+            out.append(f"| {h.severity} | {h.rule} | `{h.file}:{h.line}` | `{h.text.replace('|', '¦')}` | {h.why} |")
+    else:
+        out.append("No risky constructs found.")
+    out += ["", "## Per-theorem details", ""]
+    for r, v in zip(reports, verdicts):
+        out += [f"### {ICON[v.level]} `{r['theoremName']}` ({v.level})", ""]
+        if r.get("module"):
+            out += [f"Defined in `{r['module']}`, line {r['line']}.", ""]
+        if r.get("doc"):
+            out += [f"**Docstring (what it claims):** {r['doc'].strip()}", ""]
+        out += ["**Statement as elaborated (what it proves):**", "", "```lean", r.get("statement", ""), "```", ""]
+        for x in v.reasons:
+            out.append(f"- ❗ {x}")
+        for x in v.review:
+            out.append(f"- 🔎 {x}")
+        for x in v.notes:
+            out.append(f"- ℹ️ {x}")
+        out.append(f"- Axioms: {', '.join('`'+a+'`' for a in r.get('axioms', [])) or 'none'}")
+        w = r.get("witness") or {}
+        if w.get("witness"):
+            out.append(f"- Hypotheses satisfiable, e.g. {w['witness']}")
+        if r.get("userDecls"):
+            out += ["", "<details><summary>Project definitions the statement depends on</summary>", ""]
+            for d in r["userDecls"]:
+                out += [f"`{d['name']}` ({d['kind']}, {d['module']}):", "```lean", f"{d['type']}"
+                        + (f"\n:= {d['value']}" if d.get("value") else ""), "```"]
+            out += ["</details>"]
+        out += ["", "<details><summary>Fully explicit form (instances and coercions visible)</summary>", "",
+                "```lean", r.get("statementExplicit", ""), "```", "</details>", ""]
+        if r["theoremName"] in llm:
+            b = llm[r["theoremName"]]
+            out += ["**Blind back-translation (the model did not see the claim):**", "", b["reading"], ""]
+            if b.get("match"):
+                out += [f"**Claim comparison:** {b['match']}: {b.get('why', '')}", ""]
+            if b.get("probes"):
+                pr = b["probes"]
+                out += [f"**Concrete-case probes:** {len(pr['proposed'])} proposed, {pr['settled']} settled by Lean, "
+                        f"{pr['agreements']} agree with the claim.", ""]
+                out += [f"- counterexample: {c}" for c in pr["counterexamples"]]
+                out += [f"- discrepancy: {d}" for d in pr["discrepancies"]]
+                out += [""]
+    out += ["## What this report does not prove", "",
+            "No tool can certify that a formal statement means what an English claim means. "
+            "A PASS says the proof is genuine and the statement shows none of the known failure "
+            "patterns. Someone still has to read the elaborated statement and the listed definitions "
+            "and confirm they match the claim. Those few lines are the only part left to trust.", ""]
+    return "\n".join(out)
+
+
+BACKTRANSLATE_PROMPT = """You are auditing a Lean 4 theorem. You have NOT been told what it is supposed
+to prove. Translate the formal statement below into precise plain English,
+stating every hypothesis, the exact types (natural numbers truncate subtraction
+and division; x / 0 = 0), and any project-specific definitions it relies on.
+Then list anything that makes the statement weaker, narrower or stranger than
+a mathematician would expect. Be brief.
+
+Statement:
+{statement}
+
+Project definitions it depends on:
+{defs}
+"""
+
+
+COMPARE_PROMPT = """A claim and a precise English reading of a formal Lean statement follow.
+Would proving the formal statement establish the mathematics of the claim?
+
+Do not count as differences: attribution or history ("X proved", "checked by computer
+up to N"), wording, context the claim mentions only in passing, or conventions at
+degenerate values the claim leaves unspecified (n = 0, empty sets, x / 0 = 0), unless
+such a convention makes the statement trivial or false.
+
+Answer on the first line with exactly one word:
+MATCH  - same mathematics, up to the conventions above
+MINOR  - a real difference, but a careful reader would accept it or fix it in a minute
+MAJOR  - a wrong constant or bound, a changed quantifier order, a missing or extra
+         hypothesis, a statement that is trivial or false where the claim is not, or a
+         different statement altogether: proving it would not establish the claim
+Then list each difference, one sentence per line (nothing for MATCH).
+
+Claim: {claim}
+
+What the formal statement says:
+{reading}
+"""
+
+SEVERITY = ("MAJOR", "MINOR", "MATCH")
+
+
+def split_cmd(cmd: str) -> list[str]:
+    # Windows paths need non-POSIX splitting, which keeps quotes: strip them (`--tools ""` -> "")
+    toks = shlex.split(cmd, posix=os.name != "nt")
+    return [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t for t in toks]
+
+
+CACHE_DIR = Path(os.environ.get("LEANAUDIT_CACHE", Path.home() / ".cache" / "leanaudit" / "llm"))
+
+
+def ask(cmd: str, prompt: str, sample: int = 0) -> str:
+    """Run the model command on a prompt. Answers are cached on disk by
+    (command, prompt, sample), so reruns are free; `sample` > 0 asks for an
+    independent extra answer to the same prompt (for majority votes)."""
+    key = hashlib.sha256(f"{cmd}|{sample}|{prompt}".encode()).hexdigest()
+    cached = CACHE_DIR / f"{key}.txt"
+    if cached.exists():
+        return cached.read_text(encoding="utf-8")
+    for _attempt in range(2):
+        try:
+            p = subprocess.run(split_cmd(cmd), input=prompt, capture_output=True,
+                               text=True, encoding="utf-8", errors="replace", timeout=300)
+        except subprocess.TimeoutExpired:
+            continue
+        ans = p.stdout.strip()
+        if ans and p.returncode == 0 and "hit your" not in ans[:200].lower():
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            cached.write_text(ans, encoding="utf-8")
+            return ans
+        if ans:
+            return ans
+    return "(command failed: no answer after 2 attempts)"
+
+
+def backtranslate(cmd: str, r: dict, claim: str | None, votes: int = 1) -> dict:
+    """Two separate calls: a blind reading of the statement (the model never sees the
+    claim, so it cannot rationalize toward it), then a comparison of reading vs claim."""
+    defs = "\n".join(f"- {d['name']} : {d['type']}" + (f" := {d['value']}" if d.get("value") else "")
+                     for d in r.get("userDecls", [])) or "(none)"
+    statement = r.get("statement", "")
+    if r.get("statementExplicit"):
+        # the explicit form shows coercions and numeral types (`(1 / 3 : ℕ)` vs `(1 / 3 : ℝ)`)
+        statement += ("\n\nFully explicit form (instances, coercions and numeral types visible):\n"
+                      + r["statementExplicit"][:3000])
+    reading = ask(cmd, BACKTRANSLATE_PROMPT.format(statement=statement, defs=defs))
+    out = {"reading": reading}
+    if not claim:
+        # the theorem's own name and docstring are claims too ("terminatesOnEveryInput")
+        short = r["theoremName"].split(".")[-1]
+        doc = (r.get("doc") or "").strip()
+        claim = f"(theorem name `{short}`) {doc}".strip()
+    if not reading.startswith("(command failed"):
+        out.update(compare(cmd, claim, reading, votes))
+    return out
+
+
+def compare_once(cmd: str, claim: str, reading: str, sample: int = 0) -> dict:
+    ans = ask(cmd, COMPARE_PROMPT.format(claim=claim, reading=reading), sample).strip()
+    first, _, rest = ans.partition("\n")
+    words = set(re.findall(r"\b(MATCH|MINOR|MAJOR)\b", first.upper()))
+    # conservative: if the model hedges between several grades, keep the most severe
+    return {"match": next((w for w in SEVERITY if w in words), "UNCLEAR"), "why": rest.strip() or first}
+
+
+def compare(cmd: str, claim: str, reading: str, samples: int = 1) -> dict:
+    """Grade `samples` independent comparisons and take the median grade, so one
+    noisy answer can't flip the result. The reasons come from a sample that has it."""
+    votes = [compare_once(cmd, claim, reading, k) for k in range(samples)]
+    graded = sorted((v for v in votes if v["match"] != "UNCLEAR"), key=lambda v: SEVERITY.index(v["match"]))
+    if not graded:
+        return {"match": "UNCLEAR", "why": votes[0]["why"], "votes": []}
+    median = graded[len(graded) // 2]["match"]
+    why = next(v["why"] for v in graded if v["match"] == median)
+    return {"match": median, "why": why, "votes": [v["match"] for v in votes]}
+
+# ---------------------------------------------------------------- main
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("project", type=Path, help="Lake project directory")
+    ap.add_argument("theorems", nargs="*", help="fully qualified theorem names (default: all)")
+    ap.add_argument("--import", dest="imports", action="append",
+                    help="module(s) to import (default: the project's lean_lib roots)")
+    ap.add_argument("--trust", action="append", default=[],
+                    help="extra module root to treat as trusted library code")
+    ap.add_argument("--claim", help="the informal claim, shown in the report")
+    ap.add_argument("--llm-cmd", help="command that reads a prompt on stdin and answers on stdout, "
+                    "used for blind back-translation (e.g. \"claude -p\")")
+    ap.add_argument("--votes", type=int, default=1,
+                    help="independent claim comparisons per theorem, median grade (default 1; on the "
+                         "benchmark 3 votes changed no conclusion)")
+    ap.add_argument("--probe", action="store_true",
+                    help="with --llm-cmd: the model picks concrete test points from the claim and Lean "
+                         "evaluates the formal statement there")
+    ap.add_argument("--no-build", action="store_true", help="skip `lake build`")
+    ap.add_argument("--no-replay", action="store_true", help="skip kernel replay")
+    ap.add_argument("--tactic-heartbeats", type=int,
+                    help="heartbeat budget (thousands) per automation attempt (default 20000)")
+    ap.add_argument("--statements-only", action="store_true",
+                    help="judge statements only (benchmark mode: `sorry` proofs are expected)")
+    ap.add_argument("--out", type=Path, help="Markdown report path (default: PROJECT/leanaudit-report.md)")
+    ap.add_argument("--json", type=Path, help="also write raw results as JSON")
+    ap.add_argument("--timeout", type=int, default=1800)
+    a = ap.parse_args()
+
+    t0 = time.monotonic()
+
+    def phase(msg: str) -> None:
+        print(f"[{time.monotonic() - t0:6.0f}s] {msg}", file=sys.stderr)
+
+    project = a.project.resolve()
+    roots = lib_roots(project)
+    if not roots:
+        sys.exit("error: no lean_lib found in lakefile; pass --import")
+    imports = a.imports or roots
+    trusted = DEFAULT_TRUSTED + a.trust
+    if set(roots) & set(trusted):
+        sys.exit(f"error: project root(s) {set(roots) & set(trusted)} are in the trusted list")
+
+    if not a.no_build:
+        phase("building project ...")
+        b = run([lake(), "build"], project, a.timeout)
+        if b.returncode != 0:
+            sys.exit("error: lake build failed:\n" + (b.stdout + b.stderr)[-3000:])
+
+    phase("scanning sources ...")
+    hits = source_scan(project)
+    replay: dict[str, str] = {}
+    if not a.no_replay:
+        phase("kernel replay ...")
+        replay = kernel_replay(project, project_modules(project, roots), a.timeout)
+    phase("auditing statements ...")
+    reports, log = lean_audit(project, imports, a.theorems, roots, trusted, a.timeout, a.tactic_heartbeats)
+    verdicts = [judge(r, replay, hits, project, a.statements_only) for r in reports]
+    llm: dict[str, dict] = {}
+    if a.llm_cmd:
+        todo = [(r, v) for r, v in zip(reports, verdicts) if v.level in ("PASS", "REVIEW") and r.get("found")]
+        phase(f"back-translating {len(todo)} theorem(s) ...")
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            results = ex.map(lambda rv: backtranslate(a.llm_cmd, rv[0], a.claim, a.votes), todo)
+            for (r, v), res in zip(todo, results):
+                llm[r["theoremName"]] = res
+                if res.get("match") == "MAJOR":
+                    v.review.insert(0, f"an independent model finds a major difference from the claim: "
+                                       f"{res.get('why', '')} (model judgment, not a proof)")
+                    if v.level == "PASS":
+                        v.level = "REVIEW"
+        if a.probe:
+            phase(f"probing {len(todo)} theorem(s) at concrete points ...")
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                proposals = list(ex.map(lambda rv: propose_probes(
+                    a.llm_cmd, rv[0].get("statement", ""),
+                    a.claim or f"(theorem name `{rv[0]['theoremName'].split('.')[-1]}`) {rv[0].get('doc') or ''}"),
+                    todo))
+            items = [(r["theoremName"], ps) for (r, _), ps in zip(todo, proposals)]
+            results = run_probes(project, imports, trusted, a.timeout, a.tactic_heartbeats, items)
+            for (r, v), (name, ps) in zip(todo, items):
+                f = probe_findings(ps, results.get(name, []))
+                llm.setdefault(name, {})["probes"] = {"proposed": ps, "lean": results.get(name, []), **f}
+                for ce in f["counterexamples"]:
+                    v.reasons.insert(0, f"counterexample: {ce}")
+                    v.level = "MISLEADING"
+                for d in f["discrepancies"]:
+                    v.review.insert(0, f"probe: {d} (the claim's side is a model reading; Lean's side is proved)")
+                    if v.level == "PASS":
+                        v.level = "REVIEW"
+
+    md = render(project, reports, verdicts, hits, replay, a.claim, llm)
+    out = a.out or project / "leanaudit-report.md"
+    out.write_text(md, encoding="utf-8")
+    if a.json:
+        a.json.write_text(json.dumps({"reports": reports, "verdicts": [v.__dict__ for v in verdicts],
+                                      "source": [h.__dict__ for h in hits], "replay": replay,
+                                      "lean_log": log}, indent=2, ensure_ascii=False), encoding="utf-8")
+    for r, v in zip(reports, verdicts):
+        print(f"{v.level:8} {r['theoremName']}")
+    phase(f"done. report: {out}")
+    worst = min((["FAIL", "MISLEADING", "REVIEW", "PASS"].index(v.level) for v in verdicts), default=3)
+    sys.exit({0: 2, 1: 2, 2: 1, 3: 0}[worst])
+
+
+if __name__ == "__main__":
+    main()

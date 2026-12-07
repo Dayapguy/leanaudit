@@ -1,0 +1,11 @@
+.lake/
+.leanaudit/
+**/.lake/
+**/.leanaudit/
+__pycache__/
+oeis_cache/
+# Raw benchmark data lives in the GitHub release (leanaudit-bench-data.tar.gz)
+bench/**/*.jsonl
+bench/heldout/sae.log
+bench/data/putnam_informal.json
+.cache-get.log
