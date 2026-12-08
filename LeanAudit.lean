@@ -712,6 +712,10 @@ structure Report where
   automationBudgetExhausted : Bool := false
   /-- Wall-clock time of each check, to see where an audit spends its time. -/
   timings : Array Timing := #[]
+  /-- `statementKey` of the theorem: the caller caches results under it. -/
+  cacheKey : String := ""
+  /-- The caller already holds a result for `cacheKey`; only the proof facts were recomputed. -/
+  cached : Bool := false
   /-- Set when the audit itself failed (e.g. an internal error in a worker task). -/
   error : Option String := none
   deriving ToJson
@@ -828,6 +832,42 @@ def plausibleCounterexample (goal : Expr) (heartbeats : Nat := tacticHeartbeats 
   s.restore
   return r
 
+/-! ### Incremental audits
+
+The statement checks depend only on the statement and on the untrusted declarations it
+reaches, never on the proof. `statementKey` hashes exactly that, so a re-run can reuse an
+earlier result for every theorem whose key is unchanged. The caller salts its cache with the
+auditor's source, the toolchain and the dependency versions. A global change that does not
+touch the statement (a new `@[simp]` lemma elsewhere) can only make automation stronger, so a
+reused result is never wrong; at worst it misses what the stronger automation would find. -/
+
+/-- Hash of the statement (its structure and its printed forms, so renamed binders count) and
+of every untrusted declaration it reaches: name, module, kind, the attributes the checks read,
+type and value. -/
+def statementKey (ty : Expr) : MetaM UInt64 := do
+  let env ← getEnv
+  let mut h := mixHash ty.hash (hash (← pp ty))
+  h := mixHash h (hash (← ppExplicit ty))
+  for u in ← userClosure ty.getUsedConstants do
+    let some ci := env.find? u | continue
+    h := mixHash h (hash u)
+    h := mixHash h (hash ((moduleOf env u).getD .anonymous))
+    h := mixHash h (hash (kindOf ci))
+    h := mixHash h (hash (← Meta.isInstance u))
+    h := mixHash h (hash ((Compiler.getImplementedBy? env u).getD .anonymous))
+    h := mixHash h (hash ci.isUnsafe)
+    h := mixHash h (hash ((← isReducible u), (← isIrreducible u)))
+    h := mixHash h (mixHash ci.type.hash (hash (← pp ci.type)))
+    if let .defnInfo d := ci then h := mixHash h (mixHash d.value.hash (hash (← pp d.value)))
+  return h
+
+/-- Does the caller already hold a result for this key? `LEANAUDIT_CACHED` names a file with
+one key per line. -/
+def isCachedKey (key : String) : IO Bool := do
+  let some path ← IO.getEnv "LEANAUDIT_CACHED" | return false
+  unless ← System.FilePath.pathExists path do return false
+  return (← IO.FS.lines path).any (· == key)
+
 def auditTerm (n : Name) : TermElabM Report := do
   let env ← getEnv
   let some ci := env.find? n | return { theoremName := n.toString, found := false }
@@ -836,19 +876,23 @@ def auditTerm (n : Name) : TermElabM Report := do
   let ranges ← findDeclarationRanges? n
   let line := ranges.map (·.range.pos.line) |>.getD 0
   let endLine := ranges.map (·.range.endPos.line) |>.getD 0
+  -- the proof facts are cheap and always recomputed; the statement checks may be cached
+  let key ← try pure (toString (← statementKey ci.type)) catch _ => pure ""
+  let base : Report := {
+    theoremName := n.toString, found := true, kind := kindOf ci
+    module := (moduleOf env n).map toString |>.getD "", line, endLine
+    axioms := axs.map toString
+    nonstandardAxioms := (axs.filter (!standardAxioms.contains ·)).map toString
+    usesSorry := axs.contains ``sorryAx
+    usesNativeDecide := axs.any isNativeAxiom
+    isUnsafe := ci.isUnsafe
+    doc, cacheKey := key }
+  if key != "" && (← isCachedKey key) then return { base with cached := true }
   withBudget do
     let ty := ci.type
-    let mut r : Report := {
-      theoremName := n.toString, found := true, kind := kindOf ci
-      module := (moduleOf env n).map toString |>.getD "", line, endLine
+    let mut r : Report := { base with
       statement := ← pp ty
       statementExplicit := truncate (← ppExplicit ty) 3000
-      axioms := axs.map toString
-      nonstandardAxioms := (axs.filter (!standardAxioms.contains ·)).map toString
-      usesSorry := axs.contains ``sorryAx
-      usesNativeDecide := axs.any isNativeAxiom
-      isUnsafe := ci.isUnsafe
-      doc
       hazards := scanHazards ty }
     -- `(S : T := v)` in a theorem looks like a definition of `S` but only sets a default argument
     -- (`forallTelescope` keeps the `optParam` / `autoParam` annotations on the local types)
@@ -958,9 +1002,21 @@ def auditTerm (n : Name) : TermElabM Report := do
 
 def audit (n : Name) : CommandElabM Report := liftTermElabM (auditTerm n)
 
+/-- With `LEANAUDIT_STREAM` set to a directory, write each report there as soon as it is done
+(one file per theorem, renamed into place), so the caller can start on it while the other
+theorems are still being audited. A command's printed output only appears when it ends. -/
+def streamReport (r : Report) : IO Unit := do
+  let some dir ← IO.getEnv "LEANAUDIT_STREAM" | return
+  try
+    let f : System.FilePath := System.FilePath.mk dir / s!"{hash r.theoremName}.json"
+    IO.FS.writeFile (f.withExtension "tmp") (toJson r).compress
+    IO.FS.rename (f.withExtension "tmp") f
+  catch _ => pure ()
+
 /-- Audit several theorems at once, in parallel. -/
 def auditMany (names : Array Name) : CommandElabM (Array Report) := liftTermElabM do
-  parallelMap names auditTerm fun n e => { theoremName := n.toString, found := false, error := some e }
+  parallelMap names (fun n => do let r ← auditTerm n; streamReport r; pure r)
+    fun n e => { theoremName := n.toString, found := false, error := some e }
 
 syntax (name := leanauditCmd) "#leanaudit " ident : command
 

@@ -23,8 +23,13 @@ With no theorem names it audits every user-written theorem. It writes
 `leanaudit-report.md` in the project (`--out` to change), plus raw JSON with
 `--json`. Exit code: 0 all PASS, 1 something needs REVIEW, 2 FAIL/MISLEADING.
 
+Re-runs only re-check what changed: a theorem whose statement and project
+definitions are unchanged reuses its earlier result (`--no-cache` turns this
+off; see "Re-runs and the auditor itself" below). Model calls run 4 at a time
+(`--llm-jobs N`).
+
 `python selftest.py PROJECT [Mathlib]` runs the auditor on planted cases in
-that project's own toolchain (37 checks): one positive case per check, plus
+that project's own toolchain (38 checks): one positive case per check, plus
 honest controls. It exits 1 if any check stopped firing or a control got
 flagged. It caught two silent regressions while the benchmark was being
 measured: the small-instance search stopped at the first value satisfying the
@@ -53,8 +58,9 @@ Profile from the held-out run (`LEANAUDIT_TRACE=1` prints one line per
 automation attempt; each report also carries per-phase `timings`), 4-core
 Codespace with a warm file cache, 25 statements per Lean process:
 `import Mathlib` about 8 s, elaborating the statements about 2.5 s,
-compiling the auditor about 4 s, then the audit itself. Precompiling the
-auditor would save only those 4 s per process. The audit is dominated by
+compiling the auditor about 4 s, then the audit itself. (The CLI now
+precompiles the auditor once; the benchmark scripts still compile it in
+each process.) The audit is dominated by
 automation attempts: 227,294 of them used about 21,800 CPU-seconds, roughly
 three quarters of the run's CPU. The yield is very uneven:
 
@@ -113,6 +119,58 @@ loop-mounted `/workspaces` disk, or two Mathlib versions sharing the page
 cache, a 40 s shard took 750 s (cold `import Mathlib`: 160 s). Keep the
 project on a real disk (`/tmp` on Codespaces) and run one Mathlib version
 at a time.
+
+**Re-runs and the auditor itself (December 2026).** An agent audits, fixes
+one theorem, and audits again, so most of a re-run repeats work. Three
+changes, borrowed from build systems (ccache, Bazel) and CPU pipelines:
+
+- *Precompiled auditor.* The auditor's source used to be compiled in every
+  Lean process (about 4 s; on small projects that was most of the run). It
+  is now compiled once per auditor version and toolchain into
+  `~/.cache/leanaudit/core/`, and each audit file only imports it
+  (`LEANAUDIT_NO_PRECOMPILE=1` turns this off).
+- *Statement-keyed cache.* The statement checks depend on the statement and
+  the untrusted definitions it reaches, never on the proof. Lean hashes
+  exactly that (`statementKey`: the statement and, for every untrusted
+  definition it reaches, its name, module, kind, instance, `implemented_by`
+  and reducibility attributes, type and value, with the printed forms so
+  renamed binders count). A theorem whose key has a stored result skips the
+  checks. Proof facts (axioms, `sorry`, location) are always recomputed.
+  The cache lives in `~/.cache/leanaudit/results/`, one folder per project
+  path, salted with the auditor's source, `lean-toolchain` and
+  `lake-manifest.json`. It is never read from the project itself, so a
+  project can't ship a forged "already checked" cache. Kernel replay is
+  cached per module by the bytes of its `.olean` and of every project module
+  it imports, and probe evaluations by key and probe values. Model answers were already cached by prompt. A new global
+  lemma that the statement does not use can only make automation stronger,
+  so a reused result is never wrong; at worst it misses something stronger
+  automation would now find. `--no-cache` re-checks everything.
+- *Overlapped phases.* Kernel replay runs beside the statement audit. Lean
+  writes each theorem's report as soon as it is done, and the model calls
+  for that theorem start at once, while random testing runs. Calls go out
+  speculatively before the replay is in; a theorem that later turns FAIL or
+  MISLEADING drops its model output, as before.
+
+Measured on a 4-core Azure VM (Lean 4.36, core-only projects, no build),
+wall time of the whole CLI including kernel replay:
+
+| Run | demo (13) | redteam (33) | redteam2 (28) |
+|---|---|---|---|
+| before | 7 s | 8 s | 7 s |
+| now, no cache | 2 s | 2–3 s | 2–3 s |
+| now, nothing changed | 1 s | 1 s | 1 s |
+
+With a stand-in model (`bench/fake_llm.py`: 6 s per call, 4 in parallel,
+`--probe`) on redteam2: 140 s before, 133 s cold (that run did not have
+the precompiled auditor yet), 6 s with nothing changed, and 18 s after
+adding one theorem, including `lake build`. A cold run is bound by
+the model calls (3 per theorem), so overlap only hides Lean's few seconds.
+On every run, verdicts, reasons, review items and notes were identical to the
+previous version on all three projects. Self-test (38 checks, including one
+that re-runs with every key cached through the precompiled auditor) passes
+on 4.33.1 core-only, 4.33.1 with Mathlib, and 4.36 core-only. Not measured
+yet: a large Mathlib project, where `import Mathlib` (about 8 s per Lean
+process) is a fixed cost that none of this removes.
 
 ## Verdicts
 
@@ -659,6 +717,15 @@ The raw results, under `bench/heldout/` unless a path is given:
   wrote new theorems, so contamination can't explain their numbers.
 - The benchmark's rows are the bugs someone found and fixed. They may be
   easier to catch than bugs nobody has noticed yet.
+
+- Auditing a project runs its code: `lake build` runs its lakefile, and its
+  modules' `initialize` blocks and macros run when Lean loads them. Audit a
+  project you don't trust in a throwaway VM or container, as you would build
+  it. leanaudit does not sandbox anything.
+- The statement cache key is a 64-bit Lean hash, not a cryptographic one. An
+  author who deliberately crafts a statement to collide with one you
+  already audited could reuse its result. Use `--no-cache` on adversarial
+  code.
 
 - Matching a formal statement to an English claim can't be fully automated.
   leanaudit's goal is to shrink the human's job to reading a few lines that

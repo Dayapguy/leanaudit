@@ -12,6 +12,9 @@ Mathlib imported, the Mathlib tactics in the batteries take part too.
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -240,6 +243,37 @@ def run(project: Path, imports: list[str]) -> list[str]:
         failures.append(f"random testing: Mathlib={'Mathlib' in imports}, got {rnd}")
     elif rnd.get("SelfTest.ok_lt"):
         failures.append(f"random testing: honest ok_lt got {rnd.get('SelfTest.ok_lt')!r}")
+    # incremental audits: once every statement key is cached, a second run re-checks nothing,
+    # streams one file per theorem, and recomputes the proof facts (`c_sorry` still uses sorry)
+    many = names[:-1]
+    keys = {n: (reports.get(n) or {}).get("cacheKey") for n in many}
+    if not all(keys.values()) or len(set(keys.values())) < len(set(keys)) - 2:
+        failures.append(f"cache: missing or colliding statement keys: {keys}")
+    else:
+        kf, stream = work / "selftest-keys.txt", work / "selftest-stream"
+        with open(kf, "w", encoding="utf-8", newline="\n") as fh:
+            fh.writelines(k + "\n" for k in keys.values())
+        shutil.rmtree(stream, ignore_errors=True)
+        stream.mkdir()
+        # this run also loads the precompiled auditor (`import LeanAuditCore`), as the CLI does
+        env = {**os.environ, "LEANAUDIT_CACHED": str(kf.resolve()), "LEANAUDIT_STREAM": str(stream.resolve())}
+        header = leanaudit.core_header(project, imports, core, env)
+        f2 = work / "SelfTestCached.lean"
+        f2.write_text(header + "set_option autoImplicit false\nset_option relaxedAutoImplicit false\n" + CASES
+                      + "\n#leanaudit_many " + " ".join(f"SelfTest.{n}" for n in many) + "\n", encoding="utf-8")
+        p2 = subprocess.run([leanaudit.lake(), "env", "lean", str(f2.relative_to(project))], cwd=project,
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+                            timeout=1800)
+        again = [json.loads(l[len("LEANAUDIT_JSON "):]) for l in p2.stdout.splitlines()
+                 if l.startswith("LEANAUDIT_JSON ")]
+        stale = [r["theoremName"] for r in again
+                 if not r.get("cached") or r.get("cacheKey") != keys.get(r["theoremName"].split(".")[-1])]
+        streamed = len(list(stream.glob("*.json")))
+        sorry = next((r for r in again if r["theoremName"].endswith(".c_sorry")), {})
+        if len(again) != len(many) or stale or streamed != len(many) or not sorry.get("usesSorry"):
+            failures.append(f"cache: {len(again)} reports, not cached: {stale[:5]}, streamed {streamed}, "
+                            f"c_sorry usesSorry={sorry.get('usesSorry')}, precompiled={'LeanAuditCore' in header}; "
+                            + (p2.stdout + p2.stderr)[-1500:])
     # probe: n = 2 is a Lean-proved counterexample; the second point matches by position (m -> n)
     ps = (probe or {}).get("probes", [])
     f1 = leanaudit.probe_findings([{"values": {"n": "2"}}], ps[:1])
@@ -271,7 +305,7 @@ def main() -> None:
     project = Path(sys.argv[1]).resolve()
     imports = sys.argv[2:]
     fails = run(project, imports)
-    total = len(EXPECT) + 2 + 3 + 1 + 1
+    total = len(EXPECT) + 2 + 3 + 1 + 1 + 1
     if fails:
         print(f"SELFTEST FAILED ({len(fails)} of {total} checks):")
         for f in fails:

@@ -36,6 +36,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -149,9 +150,9 @@ def lake() -> str:
     sys.exit("error: `lake` not found; install Lean with elan first")
 
 
-def run(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess:
+def run(cmd: list[str], cwd: Path, timeout: int, env: dict | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=timeout)
+                          errors="replace", timeout=timeout, env=env)
 
 
 def lib_roots(project: Path) -> list[str]:
@@ -180,6 +181,50 @@ def core_source(trusted: list[str], tactic_heartbeats: int | None = None) -> str
     return src
 
 
+CORE_CACHE = Path(os.environ.get("LEANAUDIT_CORE_CACHE", Path.home() / ".cache" / "leanaudit" / "core"))
+
+
+def precompiled_core(project: Path, core: str) -> Path | None:
+    """Directory holding `LeanAuditCore.olean`, the auditor compiled once per auditor version and
+    toolchain, or None if it can't be built (then the source is included inline). Compiling the
+    auditor's source takes about 4 s in every Lean process; importing the compiled module is
+    nearly free. Set LEANAUDIT_NO_PRECOMPILE=1 to always compile inline."""
+    if os.environ.get("LEANAUDIT_NO_PRECOMPILE"):
+        return None
+    tc = project / "lean-toolchain"
+    salt = tc.read_text(encoding="utf-8").strip() if tc.exists() else ""
+    d = CORE_CACHE / hashlib.sha256(f"{salt}\0{core}".encode("utf-8")).hexdigest()[:16]
+    if (d / "LeanAuditCore.olean").exists():
+        return d
+    CORE_CACHE.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(dir=CORE_CACHE, prefix="build-"))
+    try:
+        (tmp / "LeanAuditCore.lean").write_text("import Lean\n" + core, encoding="utf-8")
+        p = run([lake(), "env", "lean", f"--root={tmp}", "-o", str(tmp / "LeanAuditCore.olean"),
+                 str(tmp / "LeanAuditCore.lean")], project, 900)
+        if p.returncode == 0 and (tmp / "LeanAuditCore.olean").exists():
+            try:
+                os.replace(tmp, d)          # atomic; another process may have won the race
+            except OSError:
+                pass
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    shutil.rmtree(tmp, ignore_errors=True)
+    return d if (d / "LeanAuditCore.olean").exists() else None
+
+
+def core_header(project: Path, imports: list[str], core: str, env: dict) -> str:
+    """Start of a Lean file that loads the project and the auditor: `import LeanAuditCore` when the
+    precompiled module is available (its directory is added to `env`'s LEAN_PATH, which
+    `lake env` keeps after the project's own paths), otherwise the auditor's source inline."""
+    head = "import Lean\n" + "".join(f"import {m}\n" for m in imports)
+    d = precompiled_core(project, core)
+    if d is None:
+        return head + core + "\n"
+    env["LEAN_PATH"] = os.pathsep.join(x for x in (env.get("LEAN_PATH"), str(d)) if x)
+    return head + "import LeanAuditCore\n"
+
+
 def save_trace(stdout: str) -> None:
     """With `LEANAUDIT_TRACE=<file>`, append the `LEANAUDIT_TAC` profiling lines to it."""
     path = os.environ.get("LEANAUDIT_TRACE")
@@ -193,7 +238,7 @@ CRASHED = "(crashed)"
 
 
 def random_pass(project: Path, prefix: str, names: list[str], timeout: int, tag: str = "Random",
-                per_theorem: float = 15.0) -> dict[str, str | None]:
+                per_theorem: float = 15.0, env: dict | None = None) -> dict[str, str | None]:
     """Random testing (`#leanaudit_random`) in separate Lean processes.
 
     `prefix` is a complete Lean file up to and including the auditor core. Plausible
@@ -227,7 +272,7 @@ def random_pass(project: Path, prefix: str, names: list[str], timeout: int, tag:
         # outside: kill Lean when one theorem has run for `per_theorem` seconds
         proc = subprocess.Popen([lake(), "env", "lean", str(f.relative_to(project))], cwd=project,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                start_new_session=os.name != "nt")
+                                start_new_session=os.name != "nt", env=env)
         t_start, last, last_change = time.monotonic(), (None, 0), time.monotonic()
         while proc.poll() is None:
             time.sleep(1)
@@ -254,24 +299,112 @@ def random_pass(project: Path, prefix: str, names: list[str], timeout: int, tag:
     return results
 
 
+# ---------------------------------------------------------------- incremental audits
+#
+# A re-run only re-checks what changed. Lean hashes each statement together with every
+# untrusted declaration it reaches (`statementKey`); results are kept under
+# ~/.cache/leanaudit/results/<project path hash>/ (never in the project), salted with the auditor's Lean source, the toolchain and the
+# dependency versions. Proof facts (axioms, `sorry`) are always recomputed.
+
+# fields Lean recomputes on a cache hit; everything else comes from the cached report
+FRESH_FIELDS = ("theoremName", "found", "module", "line", "endLine", "kind", "axioms",
+                "nonstandardAxioms", "usesSorry", "usesNativeDecide", "isUnsafe", "doc", "cacheKey")
+
+
+RESULT_CACHE = Path(os.environ.get("LEANAUDIT_RESULT_CACHE", Path.home() / ".cache" / "leanaudit" / "results"))
+
+
+def cache_root(project: Path) -> Path:
+    """The project's result cache. It lives in the user's own cache directory, never inside
+    the project: an audited project could otherwise ship a forged cache next to its source."""
+    return RESULT_CACHE / hashlib.sha256(str(project.resolve()).encode("utf-8")).hexdigest()[:16]
+
+
+def cache_salt(project: Path, core: str) -> str:
+    h = hashlib.sha256(core.encode("utf-8"))
+    for f in ("lean-toolchain", "lake-manifest.json"):
+        if (project / f).exists():
+            h.update((project / f).read_bytes())
+    return h.hexdigest()[:16]
+
+
+def load_cached(cache_dir: Path | None, stub: dict) -> dict:
+    """A cache-hit stub from Lean, completed with the stored statement checks."""
+    if not stub.get("cached"):
+        return stub
+    try:
+        full = json.loads((cache_dir / f"{stub['cacheKey']}.json").read_text(encoding="utf-8"))
+    except (OSError, TypeError, json.JSONDecodeError):
+        return {**stub, "found": False, "error": "cache entry missing; rerun with --no-cache"}
+    return {**full, **{k: stub[k] for k in FRESH_FIELDS if k in stub}, "cached": True}
+
+
 def lean_audit(project: Path, imports: list[str], theorems: list[str], roots: list[str],
-               trusted: list[str], timeout: int, tactic_heartbeats: int | None = None) -> tuple[list[dict], str]:
+               trusted: list[str], timeout: int, tactic_heartbeats: int | None = None,
+               cache: bool = False, on_report=None) -> tuple[list[dict], str]:
+    """Audit the statements in one Lean process. With `cache`, theorems whose statement key
+    has a stored result are not re-checked. `on_report` is called with each report as soon as
+    Lean finishes it (Lean writes them to a stream directory), so slow follow-up work such as
+    model calls can start while the other theorems are still being audited."""
     core = core_source(trusted, tactic_heartbeats)
     # one command for all theorems: Lean audits them in parallel on its task pool
     cmds = [f"#leanaudit_many {' '.join(theorems)}"] if theorems else [f"#leanaudit_root {r}" for r in roots]
-    src = "import Lean\n" + "".join(f"import {m}\n" for m in imports) + core + "\n" + "\n".join(cmds) + "\n"
+    env = dict(os.environ)
+    header = core_header(project, imports, core, env)
+    src = header + "\n".join(cmds) + "\n"
     workdir = project / ".leanaudit"
     workdir.mkdir(exist_ok=True)
     audit_file = workdir / "Audit.lean"
     audit_file.write_text(src, encoding="utf-8")
-    proc = run([lake(), "env", "lean", str(audit_file.relative_to(project))], project, timeout)
-    save_trace(proc.stdout)
+    cache_dir = None
+    if cache:
+        cache_dir = cache_root(project) / f"audit-{cache_salt(project, core)}"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        keys = workdir / "cached-keys.txt"
+        with open(keys, "w", encoding="utf-8", newline="\n") as fh:
+            fh.writelines(f.stem + "\n" for f in cache_dir.glob("*.json"))
+        env["LEANAUDIT_CACHED"] = str(keys.resolve())
+    stream = workdir / "stream"
+    if on_report:
+        shutil.rmtree(stream, ignore_errors=True)
+        stream.mkdir()
+        env["LEANAUDIT_STREAM"] = str(stream.resolve())
+    seen: set[str] = set()
+
+    def poll() -> None:
+        for f in sorted(stream.glob("*.json")):
+            if f.name in seen:
+                continue
+            try:
+                r = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            seen.add(f.name)
+            on_report(load_cached(cache_dir, r))
+
+    proc = subprocess.Popen([lake(), "env", "lean", str(audit_file.relative_to(project))], cwd=project,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                            errors="replace", env=env)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            stdout, stderr = proc.communicate(timeout=0.5)   # keeps partial output across retries
+            break
+        except subprocess.TimeoutExpired:
+            if on_report:
+                poll()
+            if time.monotonic() > deadline:
+                proc.kill()
+                proc.communicate()
+                raise
+    save_trace(stdout)
     reports, other = [], []
-    for line in proc.stdout.splitlines():
+    for line in stdout.splitlines():
         if line.startswith("LEANAUDIT_JSON "):
-            reports.append(json.loads(line[len("LEANAUDIT_JSON "):]))
+            reports.append(load_cached(cache_dir, json.loads(line[len("LEANAUDIT_JSON "):])))
         elif line.strip():
             other.append(line)
+    proc = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
     log = "\n".join(other + [proc.stderr.strip()]).strip()
     if proc.returncode != 0 and not reports:
         sys.exit(f"error: audit file failed to compile:\n{log}")
@@ -285,16 +418,21 @@ def lean_audit(project: Path, imports: list[str], theorems: list[str], roots: li
     # random testing needs Plausible (a Mathlib dependency), in its own Lean processes
     manifest = project / "lake-manifest.json"
     if manifest.exists() and "plausible" in manifest.read_text(encoding="utf-8", errors="replace").lower():
-        test = [r["theoremName"] for r in reports if r.get("found") and not (
+        test = [r["theoremName"] for r in reports if r.get("found") and not r.get("cached") and not (
             r.get("vacuousBy") or r.get("refutedBy") or (r.get("witness") or {}).get("conclusionFailsAtWitness"))]
-        prefix = "import Lean\n" + "".join(f"import {m}\n" for m in imports) + core + "\n"
-        rnd = random_pass(project, prefix, test, timeout) if test else {}
+        rnd = random_pass(project, header, test, timeout, env={k: v for k, v in env.items()
+                                                               if not k.startswith("LEANAUDIT_")}) if test else {}
         for r in reports:
             v = rnd.get(r["theoremName"])
             if v == CRASHED:
                 r["randomCrashed"] = True
             elif v:
                 r["randomCounterexample"] = v
+    if cache_dir:
+        for r in reports:
+            if r.get("cacheKey") and r.get("found") and not r.get("cached") and not r.get("error"):
+                (cache_dir / f"{r['cacheKey']}.json").write_text(json.dumps(r, ensure_ascii=False),
+                                                                 encoding="utf-8")
     return reports, log
 
 
@@ -325,15 +463,46 @@ def parse_probe_output(stdout: str) -> dict[str, list[dict]]:
 
 
 def run_probes(project: Path, imports: list[str], trusted: list[str], timeout: int,
-               tactic_heartbeats: int | None, items: list[tuple[str, list[dict]]]) -> dict[str, list[dict]]:
+               tactic_heartbeats: int | None, items: list[tuple[str, list[dict]]],
+               keys: dict[str, str] | None = None) -> dict[str, list[dict]]:
+    """Evaluate the proposed probes in Lean. With `keys` (theorem -> statement key), results
+    are cached by key and probes, and Lean only runs for the new ones."""
     core = core_source(trusted, tactic_heartbeats)
-    src = ("import Lean\n" + "".join(f"import {m}\n" for m in imports) + core + "\n"
-           + probes_cmd(items) + "\n")
+    out: dict[str, list[dict]] = {}
+    cdir = cache_root(project) / f"probes-{cache_salt(project, core)}"
+
+    def path(t: str, ps: list[dict]) -> Path | None:
+        if not keys or not keys.get(t):
+            return None
+        vals = json.dumps([p.get("values") for p in ps], sort_keys=True, ensure_ascii=False)
+        return cdir / (hashlib.sha256(f"{keys[t]}|{vals}".encode()).hexdigest()[:32] + ".json")
+    todo = []
+    for t, ps in items:
+        f = path(t, ps)
+        if f and f.exists():
+            out[t] = json.loads(f.read_text(encoding="utf-8"))
+        elif ps:
+            todo.append((t, ps))
+    if not todo:
+        return out
+    out.update(_run_probes(project, imports, core, timeout, todo))
+    for t, ps in todo:
+        f = path(t, ps)
+        if f and t in out:
+            cdir.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps(out[t], ensure_ascii=False), encoding="utf-8")
+    return out
+
+
+def _run_probes(project: Path, imports: list[str], core: str, timeout: int,
+                items: list[tuple[str, list[dict]]]) -> dict[str, list[dict]]:
+    env = dict(os.environ)
+    src = core_header(project, imports, core, env) + probes_cmd(items) + "\n"
     workdir = project / ".leanaudit"
     workdir.mkdir(exist_ok=True)
     f = workdir / "Probe.lean"
     f.write_text(src, encoding="utf-8")
-    proc = run([lake(), "env", "lean", str(f.relative_to(project))], project, timeout)
+    proc = run([lake(), "env", "lean", str(f.relative_to(project))], project, timeout, env)
     return parse_probe_output(proc.stdout)
 
 
@@ -414,14 +583,64 @@ def propose_probes(cmd: str, statement: str, claim: str) -> list[dict]:
     return [p for p in ps if isinstance(p, dict) and isinstance(p.get("values"), dict)][:5]
 
 
-def kernel_replay(project: Path, modules: list[str], timeout: int) -> dict[str, str]:
-    """Re-check every project module's declarations with the kernel (leanchecker)."""
+def kernel_replay(project: Path, modules: list[str], timeout: int, cache: bool = False) -> dict[str, str]:
+    """Re-check every project module's declarations with the kernel (leanchecker).
+
+    With `cache`, a module is not replayed again when its compiled `.olean` and the `.olean`
+    of every project module it imports, directly or not, are byte-identical to a set that
+    already replayed cleanly (same toolchain and dependencies). The replay checks the module's
+    declarations against its imports, so the imports are part of the key: an edited import
+    can break a module whose own bytes did not change."""
+    cdir = cache_root(project) / "replay"
+    salt = b"".join((project / f).read_bytes() for f in ("lean-toolchain", "lake-manifest.json")
+                    if (project / f).exists())
+    build = project / ".lake" / "build" / "lib" / "lean"
+    built = {".".join(p.relative_to(build).with_suffix("").parts): p
+             for p in build.rglob("*.olean")} if cache and build.is_dir() else {}
+    digests: dict[str, str] = {}
+
+    def project_imports(m: str) -> set[str] | None:
+        # over-approximate: any built project module whose name occurs in the source
+        try:
+            text = (project / (m.replace(".", "/") + ".lean")).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None     # source not where we look (custom srcDir): don't cache
+        return {n for n in built if n != m and re.search(r"(?<![\w.'])" + re.escape(n) + r"(?![\w.'])", text)}
+
+    def key(m: str) -> Path | None:
+        if m not in built:
+            return None
+        closure, todo = set(), [m]
+        while todo:
+            x = todo.pop()
+            if x in closure:
+                continue
+            deps = project_imports(x)
+            if deps is None:
+                return None
+            closure.add(x)
+            todo.extend(deps)
+        h = hashlib.sha256(m.encode() + b"|" + salt)
+        for x in sorted(closure):
+            if x not in digests:
+                digests[x] = hashlib.sha256(built[x].read_bytes()).hexdigest()
+            h.update(f"|{x}={digests[x]}".encode())
+        return cdir / h.hexdigest()
+
     def one(m: str) -> tuple[str, str]:
+        k = key(m)
+        if k and k.exists():
+            return m, "ok"
         try:
             p = run([lake(), "env", "leanchecker", m], project, timeout)
-            return m, "ok" if p.returncode == 0 else ("FAILED: " + (p.stdout + p.stderr).strip()[-600:])
         except subprocess.TimeoutExpired:
             return m, "timeout"
+        if p.returncode == 0:
+            if k:
+                cdir.mkdir(parents=True, exist_ok=True)
+                k.write_text("ok", encoding="utf-8")
+            return m, "ok"
+        return m, "FAILED: " + (p.stdout + p.stderr).strip()[-600:]
     with ThreadPoolExecutor(max_workers=max(1, min(8, (os.cpu_count() or 2) // 2))) as ex:
         return dict(ex.map(one, modules))
 
@@ -871,6 +1090,10 @@ def main() -> None:
     ap.add_argument("--out", type=Path, help="Markdown report path (default: PROJECT/leanaudit-report.md)")
     ap.add_argument("--json", type=Path, help="also write raw results as JSON")
     ap.add_argument("--timeout", type=int, default=1800)
+    ap.add_argument("--no-cache", action="store_true",
+                    help="re-check every theorem (by default, a theorem whose statement and "
+                         "definitions are unchanged reuses the stored result)")
+    ap.add_argument("--llm-jobs", type=int, default=4, help="model calls run in parallel (default 4)")
     a = ap.parse_args()
 
     t0 = time.monotonic()
@@ -895,36 +1118,70 @@ def main() -> None:
 
     phase("scanning sources ...")
     hits = source_scan(project)
-    replay: dict[str, str] = {}
+    cache = not a.no_cache
+    # The phases overlap: kernel replay runs beside the statement audit, and model calls start
+    # on each theorem as soon as Lean has finished it (random testing runs meanwhile).
+    bg = ThreadPoolExecutor(max_workers=1)
+    pool = ThreadPoolExecutor(max_workers=max(1, a.llm_jobs)) if a.llm_cmd else None
+    replay_job = None
     if not a.no_replay:
-        phase("kernel replay ...")
-        replay = kernel_replay(project, project_modules(project, roots), a.timeout)
+        phase("kernel replay (in the background) ...")
+        replay_job = bg.submit(kernel_replay, project, project_modules(project, roots), a.timeout, cache)
+
+    def claim_for(r: dict) -> str:
+        return a.claim or f"(theorem name `{r['theoremName'].split('.')[-1]}`) {r.get('doc') or ''}"
+    jobs: dict[str, tuple] = {}
+
+    def start_llm(r: dict) -> None:
+        # Speculative: the replay is not in yet. Only replay or random testing can still
+        # make a theorem FAIL or MISLEADING, and those keep the old rule (no model output).
+        name = r["theoremName"]
+        if not pool or name in jobs or not r.get("found"):
+            return
+        if judge(r, {}, hits, project, a.statements_only).level not in ("PASS", "REVIEW"):
+            return
+        jobs[name] = (pool.submit(backtranslate, a.llm_cmd, r, a.claim, a.votes),
+                      pool.submit(propose_probes, a.llm_cmd, r.get("statement", ""), claim_for(r))
+                      if a.probe else None)
+
     phase("auditing statements ...")
-    reports, log = lean_audit(project, imports, a.theorems, roots, trusted, a.timeout, a.tactic_heartbeats)
+    reports, log = lean_audit(project, imports, a.theorems, roots, trusted, a.timeout, a.tactic_heartbeats,
+                              cache=cache, on_report=start_llm if pool else None)
+    if cache:
+        hit = sum(1 for r in reports if r.get("cached"))
+        if hit:
+            phase(f"{hit} of {len(reports)} theorem(s) unchanged since an earlier audit: reused")
+    if replay_job:
+        replay = replay_job.result()
+        phase("kernel replay done")
+    else:
+        replay = {}
+    bg.shutdown()
     verdicts = [judge(r, replay, hits, project, a.statements_only) for r in reports]
     llm: dict[str, dict] = {}
-    if a.llm_cmd:
+    if pool:
         todo = [(r, v) for r, v in zip(reports, verdicts) if v.level in ("PASS", "REVIEW") and r.get("found")]
-        phase(f"back-translating {len(todo)} theorem(s) ...")
-        with ThreadPoolExecutor(max_workers=4) as ex:
-            results = ex.map(lambda rv: backtranslate(a.llm_cmd, rv[0], a.claim, a.votes), todo)
-            for (r, v), res in zip(todo, results):
-                llm[r["theoremName"]] = res
-                if res.get("match") == "MAJOR":
-                    v.review.insert(0, f"an independent model finds a major difference from the claim: "
-                                       f"{res.get('why', '')} (model judgment, not a proof)")
-                    if v.level == "PASS":
-                        v.level = "REVIEW"
+        for r, _ in todo:
+            start_llm(r)
+        phase(f"waiting for the model on {len(todo)} theorem(s) ...")
+        for r, v in todo:
+            name = r["theoremName"]
+            if name not in jobs:          # judged FAIL before the replay, PASS after: can't happen
+                continue
+            res = jobs[name][0].result()
+            llm[name] = res
+            if res.get("match") == "MAJOR":
+                v.review.insert(0, f"an independent model finds a major difference from the claim: "
+                                   f"{res.get('why', '')} (model judgment, not a proof)")
+                if v.level == "PASS":
+                    v.level = "REVIEW"
         if a.probe:
-            phase(f"probing {len(todo)} theorem(s) at concrete points ...")
-            with ThreadPoolExecutor(max_workers=4) as ex:
-                proposals = list(ex.map(lambda rv: propose_probes(
-                    a.llm_cmd, rv[0].get("statement", ""),
-                    a.claim or f"(theorem name `{rv[0]['theoremName'].split('.')[-1]}`) {rv[0].get('doc') or ''}"),
-                    todo))
-            items = [(r["theoremName"], ps) for (r, _), ps in zip(todo, proposals)]
-            results = run_probes(project, imports, trusted, a.timeout, a.tactic_heartbeats, items)
-            for (r, v), (name, ps) in zip(todo, items):
+            items = [(r["theoremName"], jobs[r["theoremName"]][1].result()) for r, _ in todo
+                     if r["theoremName"] in jobs]
+            phase(f"probing {len(items)} theorem(s) at concrete points ...")
+            keys = {r["theoremName"]: r.get("cacheKey", "") for r, _ in todo} if cache else None
+            results = run_probes(project, imports, trusted, a.timeout, a.tactic_heartbeats, items, keys)
+            for (r, v), (name, ps) in zip([rv for rv in todo if rv[0]["theoremName"] in jobs], items):
                 f = probe_findings(ps, results.get(name, []))
                 llm.setdefault(name, {})["probes"] = {"proposed": ps, "lean": results.get(name, []), **f}
                 for ce in f["counterexamples"]:
@@ -934,6 +1191,7 @@ def main() -> None:
                     v.review.insert(0, f"probe: {d} (the claim's side is a model reading; Lean's side is proved)")
                     if v.level == "PASS":
                         v.level = "REVIEW"
+        pool.shutdown(wait=False, cancel_futures=True)
 
     md = render(project, reports, verdicts, hits, replay, a.claim, llm)
     out = a.out or project / "leanaudit-report.md"
