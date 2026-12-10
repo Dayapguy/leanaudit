@@ -310,7 +310,46 @@ def run(project: Path, imports: list[str]) -> list[str]:
         (Path(d) / "X.lean").write_text("set_option debug.skipKernelTC true in\ntheorem t : 1 = 1 := rfl\n")
         if not leanaudit.source_scan(Path(d)):
             failures.append("source scan: debug.skipKernelTC not found")
+    failures += replay_check(project)
     return failures
+
+
+EVIL = """import Lean
+open Lean Elab Command
+
+theorem fine : 1 + 1 = 2 := rfl
+
+set_option debug.skipKernelTC true in
+run_cmd liftCoreM do
+  addDecl (.thmDecl { name := `evilFalse, levelParams := [], type := mkConst ``False,
+                      value := mkConst ``True.intro })
+"""
+
+
+def replay_check(project: Path) -> list[str]:
+    """Kernel replay must reject a theorem the elaborator let through without the kernel
+    (`False` proved by `True.intro`), blame only its module, and pass the others, including
+    a string `decide` that the export checker alone wrongly rejects (lean4#15643). It runs
+    whichever replay this toolchain gets: `leanexport` from Lean 4.36, else leanchecker per
+    module."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        shutil.copy(project / "lean-toolchain", tmp / "lean-toolchain")
+        (tmp / "lakefile.toml").write_text('name = "R"\ndefaultTargets = ["R"]\n\n[[lean_lib]]\nname = "R"\n')
+        (tmp / "R").mkdir()
+        (tmp / "R.lean").write_text("import R.Good\nimport R.Evil\nimport R.Str\n")
+        (tmp / "R" / "Good.lean").write_text("theorem good : True := trivial\n")
+        (tmp / "R" / "Evil.lean").write_text(EVIL)
+        (tmp / "R" / "Str.lean").write_text('theorem strNe : ("verified" = "rejected") → False := by decide\n',
+                                            encoding="utf-8")
+        b = leanaudit.run([leanaudit.lake(), "build"], tmp, 1800)
+        if b.returncode:
+            return [f"replay: test project did not build: {(b.stdout + b.stderr)[-400:]}"]
+        got = leanaudit.kernel_replay(tmp, ["R", "R.Good", "R.Evil", "R.Str"], 600)
+    mode = "leanexport" if leanaudit.export_tools(tmp) else "leanchecker per module"
+    if not got.get("R.Evil", "").startswith("FAILED") or got.get("R.Good") != "ok" or got.get("R.Str") != "ok":
+        return [f"replay ({mode}): expected R.Evil FAILED, R.Good and R.Str ok, got {got}"]
+    return []
 
 
 def main() -> None:
@@ -319,7 +358,7 @@ def main() -> None:
     project = Path(sys.argv[1]).resolve()
     imports = sys.argv[2:]
     fails = run(project, imports)
-    total = len(EXPECT) + 2 + 3 + 1 + 1 + 1 + 1
+    total = len(EXPECT) + 2 + 3 + 1 + 1 + 1 + 1 + 1
     if fails:
         print(f"SELFTEST FAILED ({len(fails)} of {total} checks):")
         for f in fails:

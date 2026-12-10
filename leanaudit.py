@@ -38,7 +38,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -620,14 +620,16 @@ def load_cached(cache_dir: Path | None, stub: dict) -> dict:
 
 def lean_audit(project: Path, imports: list[str], theorems: list[str], roots: list[str],
                trusted: list[str], timeout: int, tactic_heartbeats: int | None = None,
-               cache: bool = False, on_report=None) -> tuple[list[dict], str]:
+               cache: bool = False, on_report=None, main_only: bool = False) -> tuple[list[dict], str]:
     """Audit the statements in one Lean process. With `cache`, theorems whose statement key
     has a stored result are not re-checked. `on_report` is called with each report as soon as
     Lean finishes it (Lean writes them to a stream directory), so slow follow-up work such as
     model calls can start while the other theorems are still being audited."""
     core = core_source(trusted, tactic_heartbeats)
     # one command for all theorems: Lean audits them in parallel on its task pool
-    cmds = [f"#leanaudit_many {' '.join(theorems)}"] if theorems else [f"#leanaudit_root {r}" for r in roots]
+    cmds = ([f"#leanaudit_many {' '.join(theorems)}"] if theorems else
+            ([f"#leanaudit_shadowed {' '.join(roots)}"] if len(roots) > 1 else [])
+            + [f"#leanaudit_root {r}" + (" main" if main_only else "") for r in roots])
     env = dict(os.environ)
     header = core_header(project, imports, core, env)
     src = header + "\n".join(cmds) + "\n"
@@ -677,13 +679,13 @@ def lean_audit(project: Path, imports: list[str], theorems: list[str], roots: li
                 proc.communicate()
                 raise
     save_trace(stdout)
-    reports, other, seen = [], [], set()
+    reports, other, seen, shadowed = [], [], set(), []
     for line in stdout.splitlines():
-        if line.startswith("LEANAUDIT_JSON "):
+        if line.startswith("LEANAUDIT_SHADOWED "):
+            shadowed.append(line.split()[1:])
+        elif line.startswith("LEANAUDIT_JSON "):
             r = json.loads(line[len("LEANAUDIT_JSON "):])
-            # one Lean environment can't hold two theorems of the same name, so a repeat is
-            # the same theorem reported twice (seen on PFR with Lean 4.37, whose
-            # `PFRPalomar.Challenge` theorems were each reported twice)
+            # a repeat is the same theorem reported twice
             if r.get("theoremName") in seen:
                 continue
             seen.add(r.get("theoremName"))
@@ -692,21 +694,27 @@ def lean_audit(project: Path, imports: list[str], theorems: list[str], roots: li
             other.append(line)
     proc = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
     log = "\n".join(other + [proc.stderr.strip()]).strip()
+    clash = proc.returncode != 0 and not reports and "already contains" in log
+    if (clash or shadowed) and not theorems and len(roots) > 1 and imports == roots:
+        # libraries that declare the same names (comparator-style `Challenge` and `Solution`)
+        # can't share one environment: Lean either refuses the import (Carleson, 4.36) or keeps
+        # one module's version silently (PFR, 4.37), so the other's theorems would go unaudited.
+        # One Lean process per library.
+        print("note: libraries declare the same names"
+              + (f" (e.g. `{shadowed[0][0]}` in `{shadowed[0][1]}`)" if shadowed else "")
+              + "; auditing each library separately", file=sys.stderr)
+        out, logs, seen = [], [], set()
+        for r in roots:
+            rs, lg = lean_audit(project, [r], [], [r], trusted, timeout, tactic_heartbeats, cache, on_report,
+                                main_only)
+            # a library that imports another one sees its theorems again
+            for x in rs:
+                if (x["theoremName"], x.get("module")) not in seen:
+                    seen.add((x["theoremName"], x.get("module")))
+                    out.append(x)
+            logs.append(lg)
+        return out, "\n".join(logs)
     if proc.returncode != 0 and not reports:
-        if not theorems and len(roots) > 1 and imports == roots and "already contains" in log:
-            # libraries that can't be imported together (Carleson's comparator `Challenge`
-            # restates the project's definitions): one Lean process per library
-            print("note: the libraries can't be imported together; auditing each separately", file=sys.stderr)
-            out, logs, seen = [], [], set()
-            for r in roots:
-                rs, lg = lean_audit(project, [r], [], [r], trusted, timeout, tactic_heartbeats, cache, on_report)
-                # a library that imports another one sees its theorems again
-                for x in rs:
-                    if (x["theoremName"], x.get("module")) not in seen:
-                        seen.add((x["theoremName"], x.get("module")))
-                        out.append(x)
-                logs.append(lg)
-            return out, "\n".join(logs)
         sys.exit(f"error: audit file failed to compile:\n{log}")
     got = {r["theoremName"] for r in reports}
     for t in theorems:
@@ -915,6 +923,17 @@ def replay_plan(project: Path, jobs: int | None) -> tuple[int, bool]:
             size += sum(f.stat().st_size for f in d.rglob("*.olean"))
     need = max(1 << 30, 6 * size)          # rough peak of one leanchecker, and of the audit
     ram = total_ram()
+    if export_tools(project):
+        # leanexport maps the .olean files (shared between processes) and allocates about
+        # 1 GB on PFR or Carleson (2 GB of .olean); its checker about the same
+        one = max(1 << 30, size // 2)
+        if jobs:
+            return jobs, ram is None or ram >= need + one * jobs
+        if ram is None:
+            return 2, True
+        if ram >= need + one:
+            return max(1, min(cpus, (ram - need) // one)), True
+        return max(1, min(cpus, ram // one)), False
     if jobs:
         return jobs, ram is None or ram >= need * (jobs + 1)
     if ram is None:
@@ -986,15 +1005,244 @@ def kernel_replay(project: Path, modules: list[str], timeout: int, cache: bool =
                 cdir.mkdir(parents=True, exist_ok=True)
                 k.write_text("ok", encoding="utf-8")
             return m, "ok"
-        if p.returncode < 0:      # killed (often the out-of-memory killer): not evidence about the proof
-            return m, f"killed (signal {-p.returncode})"
-        if p.returncode > 128 and not (p.stdout + p.stderr).strip():
-            # `lake env` reports a child's signal as 128 + n (139: a crash, such as a stack
-            # overflow in the checker on a module that imports everything)
-            return m, f"killed (signal {p.returncode - 128})"
+        dead = died(p.returncode, p.stdout + p.stderr)
+        if dead:
+            return m, dead
         return m, "FAILED: " + ((p.stdout + p.stderr).strip()[-600:] or f"exit code {p.returncode}")
+    tools = export_tools(project)
+    if tools:
+        return export_replay(project, modules, timeout, key, tools, workers, confirm=lambda m: one(m)[1])
     with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
         return dict(ex.map(one, modules))
+
+
+_EXPORT_TOOLS: dict[Path, tuple[str, str] | None] = {}
+
+
+def export_tools(project: Path) -> tuple[str, str] | None:
+    """The toolchain's `leanexport` and `leanchecker` if it has `leanexport` (Lean 4.36 and
+    later), else None: the replay then runs `leanchecker MODULE` once per module, a mode Lean
+    removed after 4.37 (lean4#16690). LEANAUDIT_REPLAY=modules forces the old mode."""
+    if os.environ.get("LEANAUDIT_REPLAY") == "modules":
+        return None
+    if project not in _EXPORT_TOOLS:
+        bindir = None
+        if SANDBOX:
+            bindir = SANDBOX.prefix / "bin"
+        else:
+            try:
+                p = run([lean_bin(), "--print-prefix"], project, 120)
+                if p.returncode == 0 and p.stdout.strip():
+                    bindir = Path(p.stdout.strip().splitlines()[-1]) / "bin"
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        found = []
+        for name in ("leanexport", "leanchecker"):
+            found += [str(bindir / (name + s)) for s in ("", ".exe")
+                      if bindir and (bindir / (name + s)).exists()][:1]
+        _EXPORT_TOOLS[project] = (found[0], found[1]) if len(found) == 2 else None
+    return _EXPORT_TOOLS[project]
+
+
+def died(code: int, output: str) -> str | None:
+    """The status of a process that was killed (often by the out-of-memory killer) or crashed:
+    not evidence about the proofs. `lake env` reports a child's signal as 128 + n."""
+    if code < 0:
+        return f"killed (signal {-code})"
+    if code > 128 and not output.strip():
+        return f"killed (signal {code - 128})"
+    return None
+
+
+def export_replay(project: Path, modules: list[str], timeout: int, key, tools: tuple[str, str],
+                  workers: int = 1, confirm=None) -> dict[str, str]:
+    """Kernel replay through an export file: `leanexport` writes the modules' declarations,
+    with everything they use down to the axioms, and `leanchecker --from-export` re-checks the
+    file in a fresh kernel. The imports are loaded once for many modules rather than once per
+    module: on PFR and Carleson about 2 minutes each, against 10 and 14 minutes for one
+    leanchecker per module (which also crashed on Carleson's root module, lean4#17082)."""
+    leanexport, leanchecker = tools
+    out: dict[str, str] = {}
+    todo: dict[str, Path | None] = {}
+    for m in modules:
+        k = key(m)
+        if k and k.exists():
+            out[m] = "ok"
+        else:
+            todo[m] = k
+    src = SANDBOX.sanitized if SANDBOX else project / ".lake" / "build" / "lib" / "lean"
+    # list every compiled module, not only those to replay: a cached one can still be imported
+    listed = [m for m in modules if (src / (m.replace(".", "/") + ".olean")).exists()]
+    for m in todo:
+        if m not in listed:
+            out[m] = "not run (no compiled .olean)"
+    names: dict[str, list[str]] = {}
+    imports: dict[str, list[str]] = {}
+    skipped = 0
+    lean = str(SANDBOX.prefix / "bin" / "lean") if SANDBOX else lean_bin()
+    for i in range(0, len(listed), 200):
+        argv = [lean, "--run", str(HERE / "LeanAuditSanitize.lean"), "--list", str(src), *listed[i:i + 200]]
+        try:
+            p = run(SANDBOX.wrap(argv, lean_path=[]) if SANDBOX else argv, project, timeout)
+            lines = p.stdout.splitlines()
+        except subprocess.TimeoutExpired:
+            lines = []
+        for line in lines:
+            if line.startswith("{"):
+                d = json.loads(line)
+                names[d["module"]], imports[d["module"]] = d["consts"], d["imports"]
+                skipped += d["skipped"] if d["module"] in todo else 0
+    mods = [m for m in todo if m in listed]
+    for m in mods:
+        if m not in names:
+            out[m] = "not run (listing its declarations failed)"
+        elif not names[m]:
+            out[m] = "ok"           # declares nothing
+    if skipped:
+        print(f"note: kernel replay: {skipped} internal declaration name(s) cannot be passed to leanexport; "
+              "they are checked only through the declarations that use them", file=sys.stderr)
+    batches = export_batches([m for m in mods if names.get(m)], names, imports)
+    work = project / ".leanaudit"
+    work.mkdir(exist_ok=True)
+    status: dict[str, str] = {}
+    serial = iter(range(1 << 30))
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        def submit(b: list[str]):
+            return ex.submit(check_export, project, b, [n for m in b for n in names[m]], names, timeout,
+                             work / f"replay-{next(serial)}.export", leanexport, leanchecker)
+        running = {submit(b): b for b in batches}
+        while running:
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for f in done:
+                b = running.pop(f)
+                res = f.result()
+                # the checker stops at the first rejected declaration: check the rest again without it
+                rest = [m for m in b if res[m] == STOPPED]
+                if rest and len(rest) < len(b):
+                    running[submit(rest)] = rest
+                    res = {m: s for m, s in res.items() if s != STOPPED}
+                # modules that can't be imported together after all: split them
+                elif len(b) > 1 and all("already contains" in s for s in res.values()):
+                    for half in (b[:len(b) // 2], b[len(b) // 2:]):
+                        running[submit(half)] = half
+                    continue
+                status.update(res)
+    out.update(status)
+    # The export checker also rejects some valid proofs: it replays a declaration before the
+    # constants the kernel needs to reduce a string literal or a quotient, when the proof does
+    # not name them (lean4#15643, e.g. `decide ("a" = "b")`). A rejection stands only if
+    # leanchecker on the module, where the toolchain still has that mode, rejects it too.
+    for m in mods:
+        if confirm and out.get(m, "").startswith("FAILED"):
+            again = confirm(m)
+            if again == "ok":
+                print(f"note: kernel replay: `{m}` passes `leanchecker {m}` but not the export checker, "
+                      "which rejects some valid proofs (lean4#15643); counted as passing", file=sys.stderr)
+                out[m] = "ok"
+            elif not again.startswith("FAILED") or "from-export" in again or "usage" in again.lower():
+                out[m] += ("\n(not confirmed by `leanchecker` on the module; the export checker also rejects "
+                           "some valid proofs, lean4#15643)")
+    for m in mods:
+        if out.get(m) == "ok" and todo[m]:
+            todo[m].parent.mkdir(parents=True, exist_ok=True)
+            todo[m].write_text("ok", encoding="utf-8")
+    return {m: out[m] for m in modules}
+
+
+EQUATION_LEMMA = re.compile(r"\.(eq_\d+|eq_def|eq_unfold)$")
+
+
+def export_batches(mods: list[str], names: dict[str, list[str]], imports: dict[str, list[str]],
+                   limit: int = 30_000 if os.name == "nt" else 1_000_000) -> list[list[str]]:
+    """Group the modules to replay into as few exports as possible. `leanexport` imports a
+    batch's modules and looks each name up in the result, so a module must not share a batch
+    (or the imports of one) with another module that declares one of its names: the import
+    either fails ("environment already contains") or, from Lean 4.37 on, silently keeps one
+    of the two, and the other version is never checked (PFR's `Challenge` and `Solution`
+    declare the same six theorems). Two modules whose imports Lean already loads together
+    elsewhere can share a batch as long as neither one's own names are ambiguous. Equation
+    lemmas (`f.eq_1`), generated identically in every module that needs them, don't count.
+    The names of a batch must also fit on one command line."""
+    owners: dict[str, set[str]] = {}
+    for m, ns in names.items():
+        for n in ns:
+            if not EQUATION_LEMMA.search(n):
+                owners.setdefault(n, set()).add(m)
+    partner: dict[str, set[str]] = {}
+    for ms in owners.values():
+        if len(ms) > 1:
+            for a in ms:
+                partner.setdefault(a, set()).update(ms - {a})
+    closures: dict[str, set[str]] = {}
+
+    def closure(m: str) -> set[str]:
+        if m not in closures:
+            seen, stack = {m}, [m]
+            while stack:
+                for i in imports.get(stack.pop(), ()):
+                    if i in names and i not in seen:
+                        seen.add(i)
+                        stack.append(i)
+            closures[m] = seen
+        return closures[m]
+    together = {(x, y) for m in names for x in closure(m) for y in partner.get(x, ()) if y in closure(m)}
+    batches: list[tuple[list[str], set[str], list[int]]] = []
+    for m in mods:
+        c, size = closure(m), sum(len(n.encode("utf-8")) + 1 for n in names[m])
+        for members, union, total in batches:
+            u = union | c
+            if (total[0] + size <= limit
+                    and not any(partner.get(x, set()) & u for x in (*members, m))
+                    and all((x, y) in together for x in u for y in partner.get(x, ()) if y in u)):
+                members.append(m)
+                union |= c
+                total[0] += size
+                break
+        else:
+            batches.append(([m], set(c), [size]))
+    return [members for members, _, _ in batches]
+
+
+STOPPED = "not run (the replay stopped at an error in another module)"
+
+
+def check_export(project: Path, batch: list[str], consts: list[str], names: dict[str, list[str]],
+                 timeout: int, file: Path, leanexport: str, leanchecker: str) -> dict[str, str]:
+    argv = [leanexport, *batch, "--", *consts]
+    if SANDBOX:      # the sanitized modules hold the same declarations, and no code
+        cmd = SANDBOX.wrap(argv, None, [str(SANDBOX.sanitized), *SANDBOX.dep_libs()])
+    else:
+        cmd = [lake(), "env", *argv]
+    every = lambda s: {m: s for m in batch}
+    try:
+        try:
+            with open(file, "wb") as fh:
+                p = subprocess.run(cmd, cwd=project, stdout=fh, stderr=subprocess.PIPE, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return every("timeout")
+        err = p.stderr.decode("utf-8", "replace")
+        if p.returncode:
+            return every(died(p.returncode, err) or
+                         f"not run (leanexport failed: {err.strip()[-300:] or f'exit code {p.returncode}'})")
+        argv = [leanchecker, "--from-export", str(file)]
+        try:
+            c = run(SANDBOX.wrap(argv, None, []) if SANDBOX else argv, project, timeout)
+        except subprocess.TimeoutExpired:
+            return every("timeout")
+        text = (c.stdout + c.stderr).strip()
+        if c.returncode == 0:
+            return every("ok")
+        if died(c.returncode, text):
+            return every(died(c.returncode, text))
+        # the checker stops at the first declaration it rejects: blame the modules whose
+        # declarations the message names, or all of them when it names none of theirs
+        owner = {n: m for m in batch for n in names[m]}
+        bad = {owner[t] for t in (w.strip("'\".,;") for w in re.split(r"[\s()\[\]{}:`]+", text)) if t in owner}
+        msg = "FAILED: " + (text[-600:] or f"exit code {c.returncode}")
+        return {m: msg if m in bad or not bad else STOPPED
+                for m in batch}
+    finally:
+        file.unlink(missing_ok=True)
 
 
 def project_modules(project: Path, roots: list[str]) -> list[str]:
@@ -1143,7 +1391,7 @@ def judge(r: dict, replay: dict[str, str], hits: list[SourceHit], project: Path 
     status = replay.get(r.get("module", ""), "")
     if status.startswith("FAILED"):
         fail.append(f"kernel replay of `{r['module']}` failed")
-    elif status == "timeout" or status.startswith("killed"):
+    elif status == "timeout" or status.startswith(("killed", "not run")):
         review.append(f"kernel replay of `{r['module']}` did not finish ({status}), so the proof was not "
                       "re-checked")
     if r.get("vacuousBy"):
@@ -1488,6 +1736,9 @@ def main() -> None:
                          "evaluates the formal statement there")
     ap.add_argument("--no-build", action="store_true", help="skip `lake build`")
     ap.add_argument("--no-replay", action="store_true", help="skip kernel replay")
+    ap.add_argument("--main-only", action="store_true",
+                    help="audit only the project's end results: theorems that no other project "
+                         "declaration uses (helper lemmas are skipped; unused lemmas are included)")
     ap.add_argument("--replay-jobs", type=int,
                     help="kernel replays run at once (default: from memory and CPU count)")
     ap.add_argument("--tactic-heartbeats", type=int,
@@ -1548,8 +1799,9 @@ def main() -> None:
     pool = ThreadPoolExecutor(max_workers=max(1, a.llm_jobs)) if a.llm_cmd else None
     replay_job = None
     workers, overlap = replay_plan(project, a.replay_jobs)
+    how = f"through leanexport, {workers} at a time" if export_tools(project) else f"{workers} at a time"
     if not a.no_replay and overlap:
-        phase(f"kernel replay (in the background, {workers} at a time) ...")
+        phase(f"kernel replay (in the background, {how}) ...")
         replay_job = bg.submit(kernel_replay, project, project_modules(project, roots), a.timeout, cache, workers)
 
     def claim_for(r: dict) -> str:
@@ -1570,7 +1822,7 @@ def main() -> None:
 
     phase("auditing statements ...")
     reports, log = lean_audit(project, imports, a.theorems, roots, trusted, a.timeout, a.tactic_heartbeats,
-                              cache=cache, on_report=start_llm if pool else None)
+                              cache=cache, on_report=start_llm if pool else None, main_only=a.main_only)
     if cache:
         hit = sum(1 for r in reports if r.get("cached"))
         if hit:
@@ -1579,7 +1831,7 @@ def main() -> None:
         replay = replay_job.result()
         phase("kernel replay done")
     elif not a.no_replay:
-        phase(f"kernel replay ({workers} at a time; after the audit, since memory is too small "
+        phase(f"kernel replay ({how}; after the audit, since memory is too small "
               "to run both) ...")
         replay = kernel_replay(project, project_modules(project, roots), a.timeout, cache, workers)
     else:

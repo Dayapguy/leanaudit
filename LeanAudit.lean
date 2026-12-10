@@ -1214,11 +1214,57 @@ syntax (name := leanauditSameCmd) "#leanaudit_same " ident ident : command
   IO.println s!"LEANAUDIT_SAME {(Json.mkObj [("a", toJson a.toString), ("b", toJson b.toString), ("same", toJson res)]).compress}"
 
 /-- Audit every user-written theorem whose module lives under `root`. -/
-syntax (name := leanauditRootCmd) "#leanaudit_root " ident : command
+syntax (name := leanauditRootCmd) "#leanaudit_root " ident (&" main")? : command
+
+syntax (name := leanauditShadowedCmd) "#leanaudit_shadowed " ident+ : command
+
+/-- Before auditing several libraries in one environment: does a theorem of one of them lose
+its name to a same-named declaration of another imported module? Prints each such theorem and
+makes the `#leanaudit_root` commands after it do nothing, so the CLI can audit the libraries
+one at a time without first auditing everything for nothing. (Command output is buffered
+until the command ends, so exiting the process here would lose the lines.) -/
+@[command_elab leanauditShadowedCmd] def elabLeanAuditShadowed : CommandElab := fun stx => do
+  let roots := stx[1].getArgs.map (·.getId)
+  let env ← getEnv
+  let mut found := false
+  for i in [0:env.header.moduleNames.size] do
+    let m := env.header.moduleNames[i]!
+    unless roots.any (·.isPrefixOf m) do continue
+    let some data := env.header.moduleData[i]? | continue
+    for n in data.constNames do
+      let some (.thmInfo _) := env.find? n | continue
+      if env.getModuleIdxFor? n == some i then continue
+      -- only theorems `#leanaudit_root` would audit: equation lemmas (`f.eq_1`) are generated
+      -- in every module that needs them, so they recur legitimately and have no source range
+      if ((privateToUserName? n).getD n).isInternal || env.isProjectionFn n then continue
+      let some _ ← findDeclarationRanges? n | continue
+      IO.println s!"LEANAUDIT_SHADOWED {n} {m}"
+      found := true
+  if found then
+    modifyScope fun sc => { sc with opts := sc.opts.setBool `leanaudit.shadowed true }
+
+/-- Constants that some declaration of an untrusted (project) module refers to in its value.
+A project theorem outside this set is not used by anything else in the project: an end
+result (or dead code), not a helper lemma. -/
+def usedByProject (env : Environment) : NameSet := Id.run do
+  let mut used : NameSet := {}
+  for i in [0:env.header.moduleNames.size] do
+    if trustedRoots.contains env.header.moduleNames[i]!.getRoot then continue
+    let some data := env.header.moduleData[i]? | continue
+    for c in data.constNames do
+      let some ci := env.find? c | continue
+      let some v := ci.value? (allowOpaque := true) | continue
+      for u in v.getUsedConstants do
+        if u != c then used := used.insert u
+  return used
 
 @[command_elab leanauditRootCmd] def elabLeanAuditRoot : CommandElab := fun stx => do
+  if (← getOptions).getBool `leanaudit.shadowed then return
   let root := stx[1].getId
+  -- `#leanaudit_root R main`: only theorems no other project declaration uses
+  let mainOnly := !stx[2].isNone
   let env ← getEnv
+  let used := if mainOnly then usedByProject env else {}
   let mut found : Array (String × Nat × Name) := #[]
   -- Walk only the project's own modules (header.moduleNames / moduleData exist in
   -- every recent Lean; the internal constant-map API does not stay stable).
@@ -1236,6 +1282,14 @@ syntax (name := leanauditRootCmd) "#leanaudit_root " ident : command
       if ((privateToUserName? n).getD n).isInternal then continue
       if env.isProjectionFn n then continue
       let some ranges ← findDeclarationRanges? n | continue
+      -- another imported module declares the same name and its version is the one in the
+      -- environment (PFR's `Challenge` and `Solution` on Lean 4.37: no "already contains"
+      -- error). Auditing `ci` would audit the other module's theorem; the CLI re-runs each
+      -- library in its own process instead.
+      if env.getModuleIdxFor? n != some i then
+        IO.println s!"LEANAUDIT_SHADOWED {n} {m}"
+        continue
+      if mainOnly && used.contains n then continue
       found := found.push (m.toString, ranges.range.pos.line, n)
   let sorted := found.qsort fun (m₁, l₁, _) (m₂, l₂, _) => m₁ < m₂ || (m₁ == m₂ && l₁ < l₂)
   for r in ← auditMany (sorted.map (·.2.2)) do

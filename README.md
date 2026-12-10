@@ -28,6 +28,16 @@ definitions are unchanged reuses its earlier result (`--no-cache` turns this
 off; see "Re-runs and the auditor itself" below). Model calls run 4 at a time
 (`--llm-jobs N`).
 
+`--main-only` audits only a project's main theorems: those no other project
+declaration uses. In a sweep most theorems are helper lemmas: on PFR this
+keeps 173 of 1,037 (43 s instead of 160 s for the statement audit), on
+Carleson 394 of 2,723 (153 s instead of 50 min). It includes every theorem at
+the end of a chain, such as `PFR_conjecture`, `torsion_PFR`,
+`classical_carleson_theorem` and the `Challenge`/`Solution` statements. It
+skips a headline result that the project itself goes on to use: Carleson's
+`metric_carleson` (used by its corollaries) and PFR's `weak_PFR_int` (used in
+`PFR/Examples.lean`). Name those on the command line to audit them too.
+
 Auditing a project runs its code. For a project you don't trust, add
 `--sandbox` (Linux with bubblewrap; see "Untrusted projects" below): its code
 then runs only in a sandbox without network or access to your files, and the
@@ -42,7 +52,7 @@ found a stale committed report: `redteam2` still said FAIL for a theorem
 now, correctly, MISLEADING.
 
 `python selftest.py PROJECT [Mathlib]` runs the auditor on planted cases in
-that project's own toolchain (39 checks): one positive case per check, plus
+that project's own toolchain (40 checks): one positive case per check, plus
 honest controls. It exits 1 if any check stopped firing or a control got
 flagged. It caught two silent regressions while the benchmark was being
 measured: the small-instance search stopped at the first value satisfying the
@@ -51,7 +61,11 @@ version passes on 4.33.1 and 4.36 (core-only) and with Mathlib on Lean
 4.36.0-rc1 (Carleson's toolchain) and 4.37.0-rc1 (PFR's). It also caught a
 break during the large-project sweep: an instance-table function the auditor
 used does not exist on 4.37, so the auditor did not compile there. Run it on
-every Lean version you care about: the 34-check
+every Lean version you care about. The 40th check builds a small project
+with a `False` theorem slipped past the kernel (`debug.skipKernelTC`) and a
+valid string `decide`, and requires the kernel replay to reject exactly the
+first (it passes on 4.33.1, 4.36 and 4.37, so both replay modes below are
+covered). The 34-check
 version was only run on 4.33.1, and on 4.36 the auditor did not compile
 (`String.trim` no longer exists there), so every theorem came out FAIL.
 `bench/ctx_prev/` keeps the benchmark run from before the false-positive
@@ -202,11 +216,14 @@ What the cache and sandbox changes cost in speed:
 - **`--sandbox`.** The demo takes 5 s instead of 4 s. The first run per
   dependency set also fetches and builds the verified dependencies once.
   Sanitizing PFR's modules takes about 7 s.
-- **Memory.** A kernel replay loads its module's imports. On PFR one
-  `leanchecker` took 12.5 GB, and so did the statement audit. leanaudit now
+- **Memory.** A kernel replay with `leanchecker MODULE` loads its module's
+  imports. On PFR one took 12.5 GB, and so did the statement audit. leanaudit
   sizes the number of replays from the imported `.olean` bytes and the
   machine's RAM. When the audit and one replay don't fit together, replay
-  waits for the audit to finish (`--replay-jobs N` overrides this).
+  waits for the audit to finish (`--replay-jobs N` overrides this). The
+  export-based replay (below) needs far less: the machine's memory in use
+  peaked at 1.9 GB on PFR and 3.1 GB on Carleson with two exports beside the
+  audit, since the `.olean` files are mapped and shared between processes.
 
 ## Untrusted projects (`--sandbox`)
 
@@ -303,7 +320,11 @@ What it does not cover:
 ## How it works
 
 1. **Proof integrity**: `collectAxioms` on each theorem, plus kernel replay of
-   every project module with `leanchecker` (shipped with Lean).
+   every project module with `leanchecker` (shipped with Lean). From Lean 4.36
+   on, `leanexport` writes the modules' declarations, with everything they use
+   down to the axioms, to a file, and `leanchecker --from-export` re-checks it
+   in a fresh kernel (see "Kernel replay through `leanexport`" below). Older
+   toolchains run `leanchecker MODULE` on each module.
 2. **Source scan**: regexes over the project for `debug.skipKernelTC`,
    environment hacking, `implemented_by`, local or priority instances, custom
    notation and macros, and `#eval`/`run_cmd`. Hits inside a theorem's range
@@ -460,12 +481,26 @@ Other fixes from the sweep:
   was ignored, and Carleson's `Challenge` library wasn't built. Both are
   read from the lakefile now.
 - When libraries can't be imported together, each is audited separately.
-  A theorem reported twice is counted once (PFR's six `Challenge`
-  theorems came out twice from a single Lean process; the cause is not
-  understood).
-- Kernel replay of Carleson's top module crashes `leanchecker` (signal 11,
-  even with an unlimited stack). A crashed or killed replay now gives
-  REVIEW ("not re-checked"), never FAIL.
+- PFR's six `Challenge` theorems came out twice, and this hid a real gap:
+  the sweep above never audited PFR's actual solutions. `PFRPalomar.Challenge`
+  and `PFRPalomar.Solution` declare the same six `Marton.*` theorems (the
+  statements with `sorry`, then the proofs). Lean 4.37 imports both without
+  an error and keeps only `Challenge`'s version, so every lookup by name found
+  the `sorry`. The auditor now checks, before auditing, whether a module's
+  declaration resolves to another module's (`#leanaudit_shadowed`). If so, it
+  audits each library in its own Lean process. Re-run without replay: 1,037
+  theorems (PASS 902, REVIEW 127, FAIL 6, MISLEADING 2). `Solution`'s
+  `pfr_conjecture`, `pfr_conjecture_nine`, `torsion_pfr_conjecture`,
+  `homomorphism_pfr` and `approx_hom_pfr` are PASS, and `weak_pfr_int` is
+  REVIEW (`Real.log` junk value); `Challenge`'s six remain FAIL (`sorry`).
+- Kernel replay of Carleson's top module crashed `leanchecker` (signal 11,
+  even with an unlimited stack). This is
+  [lean4#17082](https://github.com/leanprover/lean4/issues/17082), closed
+  because Lean removed that way of running `leanchecker`
+  ([#16690](https://github.com/leanprover/lean4/pull/16690)): after 4.37 it
+  only checks export files. leanaudit now replays through `leanexport`
+  (below), where Carleson's top module checks cleanly. A crashed or killed
+  replay gives REVIEW ("not re-checked"), never FAIL.
 - Generic tokens such as `]` and `!` no longer count as project notation,
   and compiler-generated names and structure projections are not audited.
 
@@ -493,6 +528,49 @@ Applied to the saved verdicts of these runs:
 
 The JSON and Markdown reports of these runs are in the benchmark data
 release, under `bench/sweep/` (see "Raw results" below).
+
+### Kernel replay through `leanexport`
+
+`leanexport MODULE… -- NAME…` writes the named declarations and everything
+they use to an NDJSON file, and `leanchecker --from-export FILE` re-checks
+the file in a fresh kernel. One export loads the imports once for many
+modules, instead of once per module. The same VM, `--main-only`, plain mode:
+
+| Project | Replay before (`leanchecker` per module) | Replay now | Whole audit now | Memory in use (peak) |
+|---|---|---|---|---|
+| PFR | 10 min | 2 min, beside the audit | 2 min 9 s | 1.9 GB |
+| Carleson | 14 min, top module crashed | 6 min, beside the audit | 6 min 0 s | 3.1 GB |
+
+Every module of both projects checks cleanly, and the verdicts match the
+earlier runs. The export uses the sanitized modules under `--sandbox`
+(`sandboxtest.py` passes). What it took:
+
+- **Modules that declare the same names go into separate exports.**
+  `leanexport` imports the batch's modules and looks each name up in the
+  result, so PFR's `Solution` proofs would again be hidden behind
+  `Challenge`. On Lean 4.36, importing Carleson's `Challenge` library
+  together with `Carleson.Defs` fails outright ("environment already
+  contains"). A module never shares an export with a module that declares
+  one of its names. Equation lemmas (`f.eq_1`), which Lean generates
+  identically wherever needed, don't count. PFR needs 2 exports and
+  Carleson 5, run two at a time.
+- **The export checker rejects some valid proofs.** It can replay a
+  declaration before constants the kernel needs to reduce a string literal or
+  a quotient, when the proof doesn't name them
+  ([lean4#15643](https://github.com/leanprover/lean4/issues/15643), open).
+  `decide ("verified" = "rejected")` in the red team hit this. A rejection
+  now stands only if `leanchecker MODULE` (still present through 4.37) also
+  rejects the module. Otherwise the module passes, with a note. Where that
+  mode is gone, the FAIL stays and names the issue.
+- **A rejection is attributed to one module.** The checker stops at the first
+  bad declaration. The module that declares it is blamed, and the rest are
+  checked again without it. On a test project with a `False` theorem slipped
+  past the kernel, only its module fails. The per-module mode also failed
+  the root module that imports it.
+- **156 of Carleson's names can't be passed to `leanexport`.** They carry macro
+  scopes (`irreducible_def`'s `definition._@…` and `wrapped._@…`).
+  `leanexport` reads names as name literals, and these don't parse back. Each
+  is checked through the declaration that uses it, and the run prints a note.
 
 ## Red-team results
 
@@ -980,6 +1058,10 @@ The raw results, under `bench/heldout/` unless a path is given:
   have already been stress-tested.
 - The heuristics (automation battery, small-instance search, regex scan) can
   miss things. Treat PASS as "no known red flag", not a certificate.
+- Kernel replay checks what `leanexport` exports. A declaration whose name has
+  macro scopes is checked only through the declarations that use it, and on
+  toolchains after 4.37 a false rejection by the export checker
+  (lean4#15643) can no longer be cross-checked, so it stays FAIL.
 - It does not compare against a trusted reference statement. For that, use
   [comparator](https://github.com/leanprover/comparator) or
   [SafeVerify](https://github.com/GasStationManager/SafeVerify): a trusted

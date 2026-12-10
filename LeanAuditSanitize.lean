@@ -2,6 +2,10 @@
 leanaudit's olean sanitizer, used by `leanaudit.py --sandbox`.
 
     lean --run LeanAuditSanitize.lean SRC_DIR DST_DIR Module.A Module.B …
+    lean --run LeanAuditSanitize.lean --list SRC_DIR Module.A Module.B …
+
+`--list` only reads: it prints each module's declaration names (all parts of a `module`
+file) that `leanexport` can read back, which the kernel replay passes to it.
 
 For each module it reads the compiled `.olean` (and the `.olean.server` / `.olean.private`
 parts of a `module` file) from SRC_DIR and writes a copy to DST_DIR that keeps every
@@ -65,7 +69,35 @@ def jsonOf (mod : String) (dropped : Array (String × Nat)) : String :=
   Json.compress <| Json.mkObj [("module", mod),
     ("dropped", Json.mkObj (dropped.toList.map fun (n, k) => (n, toJson k)))]
 
+/-- The names of every declaration a compiled module adds (from all its parts). -/
+def constNamesOf (file : System.FilePath) : IO (Array Name) := do
+  let (head, _) ← readModuleData file
+  if !head.isModule then return head.constNames
+  let parts ← readModuleDataParts (#["olean", "olean.server", "olean.private"].map file.withExtension)
+  let mut seen : NameSet := {}
+  let mut out := #[]
+  for (d, _) in parts do
+    for n in d.constNames do
+      unless seen.contains n do
+        seen := seen.insert n
+        out := out.push n
+  return out
+
 def main (args : List String) : IO UInt32 := do
+  if let "--list" :: src :: mods := args then
+    for m in mods do
+      let file := (src : System.FilePath) / (m.replace "." "/" ++ ".olean")
+      let names ← constNamesOf file
+      let (head, _) ← readModuleData file
+      -- leanexport reads each name back as a name literal; one that does not round-trip
+      -- (macro scopes, inaccessible names) would abort it, so it is left out and counted.
+      -- It is still checked whenever an exported declaration uses it.
+      let ok := names.filter fun n => Syntax.decodeNameLit ("`" ++ n.toString) == some n
+      IO.println <| Json.compress <| Json.mkObj
+        [("module", m), ("consts", toJson (ok.map (·.toString))),
+         ("skipped", toJson (names.size - ok.size)),
+         ("imports", toJson (head.imports.map (·.module.toString)))]
+    return 0
   let src :: dst :: mods := args
     | IO.eprintln "usage: lean --run LeanAuditSanitize.lean SRC DST Module…"; return 2
   for m in mods do
