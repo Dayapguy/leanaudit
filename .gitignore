@@ -9,3 +9,4 @@ bench/**/*.jsonl
 bench/heldout/sae.log
 bench/data/putnam_informal.json
 .cache-get.log
+bench/sweep/

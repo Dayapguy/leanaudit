@@ -471,7 +471,7 @@ alarm, but on a project this size they bury the rest: they are the only
 items on 47 of PFR's REVIEW theorems and 341 of Carleson's.
 
 The JSON and Markdown reports of these runs are in the benchmark data
-release (`sweep/`).
+release, under `bench/sweep/` (see "Raw results" below).
 
 ## Red-team results
 
@@ -914,9 +914,9 @@ not PASS went from 45 to 39. The ℕ-subtraction hazards that disappeared
 there were all proved safe, for example `p - 1` under `p ≥ 5` in
 `putnam_2022_a3`.
 
-Raw results (every `.jsonl` under `bench/`, plus `bench/heldout/sae.log`)
-are not in git. They are in `leanaudit-bench-data.tar.gz` on the
-[data release](https://github.com/Dayapguy/leanaudit/releases/tag/data-2026-12-07);
+Raw results (every `.jsonl` under `bench/`, `bench/heldout/sae.log` and the
+large-project reports in `bench/sweep/`) are not in git. They are in `leanaudit-bench-data.tar.gz` on the
+[data release](https://github.com/Dayapguy/leanaudit/releases/tag/data-2026-12-10);
 run `tar xzf leanaudit-bench-data.tar.gz` at the repository root to restore
 them at the paths below. `bench/data/mfb.jsonl` comes from
 [misformal-bench](https://github.com/aarcee17/misformal-bench) (Apache-2.0).
