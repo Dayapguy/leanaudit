@@ -28,14 +28,22 @@ definitions are unchanged reuses its earlier result (`--no-cache` turns this
 off; see "Re-runs and the auditor itself" below). Model calls run 4 at a time
 (`--llm-jobs N`).
 
+Auditing a project runs its code. For a project you don't trust, add
+`--sandbox` (Linux with bubblewrap; see "Untrusted projects" below): its code
+then runs only in a sandbox without network or access to your files, and the
+auditor checks copies of its modules that contain no code.
+
 `python selftest.py PROJECT [Mathlib]` runs the auditor on planted cases in
-that project's own toolchain (38 checks): one positive case per check, plus
+that project's own toolchain (39 checks): one positive case per check, plus
 honest controls. It exits 1 if any check stopped firing or a control got
 flagged. It caught two silent regressions while the benchmark was being
 measured: the small-instance search stopped at the first value satisfying the
 hypotheses, and the default-value check missed `headD 7`. The current
-version passes on Lean 4.33.1 (core-only and with Mathlib) and on 4.36
-(core-only). Run it on every Lean version you care about: the 34-check
+version passes on 4.33.1 and 4.36 (core-only) and with Mathlib on Lean
+4.36.0-rc1 (Carleson's toolchain) and 4.37.0-rc1 (PFR's). It also caught a
+break during the large-project sweep: an instance-table function the auditor
+used does not exist on 4.37, so the auditor did not compile there. Run it on
+every Lean version you care about: the 34-check
 version was only run on 4.33.1, and on 4.36 the auditor did not compile
 (`String.trim` no longer exists there), so every theorem came out FAIL.
 `bench/ctx_prev/` keeps the benchmark run from before the false-positive
@@ -134,8 +142,11 @@ changes, borrowed from build systems (ccache, Bazel) and CPU pipelines:
   exactly that (`statementKey`: the statement and, for every untrusted
   definition it reaches, its name, module, kind, instance, `implemented_by`
   and reducibility attributes, type and value, with the printed forms so
-  renamed binders count). A theorem whose key has a stored result skips the
-  checks. Proof facts (axioms, `sorry`, location) are always recomputed.
+  renamed binders count). The key is a SHA-256, computed in Lean, over a
+  length-prefixed serialization of all of that, so a project can't craft a
+  statement whose key collides with one already audited. The self-test
+  checks the Lean SHA-256 against Python's. A theorem whose key has a stored
+  result skips the checks. Proof facts (axioms, `sorry`, location) are always recomputed.
   The cache lives in `~/.cache/leanaudit/results/`, one folder per project
   path, salted with the auditor's source, `lean-toolchain` and
   `lake-manifest.json`. It is never read from the project itself, so a
@@ -168,9 +179,109 @@ the model calls (3 per theorem), so overlap only hides Lean's few seconds.
 On every run, verdicts, reasons, review items and notes were identical to the
 previous version on all three projects. Self-test (38 checks, including one
 that re-runs with every key cached through the precompiled auditor) passes
-on 4.33.1 core-only, 4.33.1 with Mathlib, and 4.36 core-only. Not measured
-yet: a large Mathlib project, where `import Mathlib` (about 8 s per Lean
-process) is a fixed cost that none of this removes.
+on 4.33.1 core-only, 4.33.1 with Mathlib, and 4.36 core-only. For large
+Mathlib projects, see "Large real projects" below.
+
+What the cache and sandbox changes cost in speed:
+
+- **Where the cache lives.** Nothing: it is a different folder.
+- **The replay key covers imports.** Editing a module now re-replays the
+  project modules that import it, not just the module itself. Hashing the
+  `.olean` files is negligible. On a small project the extra replays hide
+  behind the audit. On a large one, an edit near the bottom of the import
+  graph re-replays most of the project, the same as a rebuild would.
+- **SHA-256 instead of a 64-bit hash.** Negligible next to the checks.
+- **`--sandbox`.** The demo takes 5 s instead of 4 s. The first run per
+  dependency set also fetches and builds the verified dependencies once.
+  Sanitizing PFR's modules takes about 7 s.
+- **Memory.** A kernel replay loads its module's imports. On PFR one
+  `leanchecker` took 12.5 GB, and so did the statement audit. leanaudit now
+  sizes the number of replays from the imported `.olean` bytes and the
+  machine's RAM. When the audit and one replay don't fit together, replay
+  waits for the audit to finish (`--replay-jobs N` overrides this).
+
+## Untrusted projects (`--sandbox`)
+
+A Lean project is a program. Lake runs its `lakefile.lean` when it loads the
+project, and Lean runs a module's `initialize` blocks, macros, elaborators,
+delaborators and tactic extensions (`positivity`, simprocs) whenever another
+file imports it. Before `--sandbox`, all of that ran with the user's
+permissions, inside the auditor's own Lean process. A hostile project could
+read your files, use the network, poison leanaudit's caches, or print a
+forged report. `sandboxtest.py` builds such a project; without the sandbox,
+its lakefile and initializer write into the home directory and its forged
+report reaches the auditor (here it crashed it).
+
+With `--sandbox`:
+
+- **Project code runs only in bubblewrap.** The build and random testing
+  (Plausible runs the project's compiled code by design) run with no
+  network, the system read-only, an empty home directory, and only the
+  project writable.
+- **The auditor runs none of the project's code.** After the build, a
+  separate program (`LeanAuditSanitize.lean`, which imports only Lean) copies
+  each compiled module, keeping every declaration and the extension entries
+  that are plain data: instances, simp lemmas, reducibility, structure info,
+  declaration ranges, docstrings. It drops everything else: compiled code,
+  syntax, macros, elaborators, delaborators, initializers, tactic
+  extensions. Allowed entries are listed explicitly, so an unknown extension
+  is dropped. The statement checks, kernel replay and probes import these
+  copies. The report lists what was dropped. On PFR, for example, that is 43
+  macros, 40 delaborators, 2 tactic elaborators and a `positivity`
+  extension, besides compiled code.
+- **Dependencies are verified.** Each one must come from
+  github.com/leanprover or github.com/leanprover-community (or be named with
+  `--trust-dep URL`), at a commit that is on one of that repository's
+  branches or tags. GitHub serves any commit of a fork by hash under the
+  original URL, so this check is needed. leanaudit fetches and builds them
+  outside the project, in `~/.cache/leanaudit/deps/`, once per toolchain and
+  dependency set. The sandbox mounts them read-only. The toolchain must be an
+  official `leanprover/lean4` release.
+- **Caches are kept apart.** Sandboxed runs use their own result cache, so a
+  result computed while project code could run is never reused. The auditor
+  is compiled by the bare toolchain, without the project's lakefile.
+
+Verdicts with and without `--sandbox` were identical on all 74 theorems of
+`demo`, `redteam` and `redteam2`: level, reasons, review items, and kernel
+replay. On PFR (Mathlib) they were identical on all 1,031 theorems; see
+"Large real projects". `sandboxtest.py` passes: no file appears in the real home directory,
+no forged report gets through, the initializer is dropped, and the planted
+contradictory theorem is still MISLEADING. On the demo, a run took 5 s
+instead of 4 s. The first run on a new toolchain or dependency set also
+fetches and builds the dependencies.
+
+On Ubuntu 23.10 and later, AppArmor stops bubblewrap from creating its
+sandbox ("loopback: Failed RTM_NEWADDR"). Allowing it takes one profile:
+
+```
+sudo tee /etc/apparmor.d/bwrap <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}
+EOF
+sudo apparmor_parser -r /etc/apparmor.d/bwrap
+```
+
+What it does not cover:
+
+- **Lean's `.olean` loader.** The sanitizer and the auditor read compiled
+  files that the project's build wrote. A file hand-crafted to exploit a
+  memory-safety bug in that loader is out of scope. The sanitizer runs in
+  the sandbox.
+- **Random testing.** It runs the project's code by design, inside the
+  sandbox, so a hostile project can hide or fake its own random-testing
+  counterexamples. Those are never kernel-checked anyway.
+- **Trusted dependencies.** Code from `leanprover` and
+  `leanprover-community` repositories, and from `--trust-dep` repositories,
+  is trusted and built outside the sandbox.
+- **Platform and setup.** It needs Linux with bubblewrap; on Windows use
+  WSL2. A project with path dependencies or a custom `packagesDir` is
+  refused.
+- **What leanaudit judges.** Whether a statement says what its English
+  claims is judged exactly as without the sandbox.
 
 ## Verdicts
 
@@ -277,6 +388,90 @@ run on a 4-core, 16 GB Linux machine, because Mathlib needs more RAM than an
 - Timing: about 30 s to audit statements, plus about 5 min of `leanchecker`
   kernel replay (`--no-replay` skips it).
 - Works on Lean 4.33.1, 4.36 and 4.37.
+
+## Large real projects (December 2026)
+
+Every theorem of two large Mathlib projects, plain mode, `--no-cache`, on
+a 4-vCPU, 16 GB Azure VM. Neither project played any part in building the
+checks.
+
+Final runs, one at a time, with all the fixes below:
+
+| Project | Theorems | Audit | Kernel replay | Total | Peak memory | PASS / REVIEW / FAIL / MISLEADING |
+|---|---|---|---|---|---|---|
+| [PFR](https://github.com/teorth/pfr) (Lean 4.37.0-rc1) | 1,031 | 3 min | 10 min | 13 min | 13.4 GB | 842 / 181 / 6 / 2 |
+| [Carleson](https://github.com/fpvandoorn/carleson) (Lean 4.36.0-rc1) | 2,723 | 50 min | 14 min | 65 min | 5.5 GB | 1,152 / 1,547 / 23 / 1 |
+
+On 16 GB both replays run one module at a time after the audit (see
+"Memory" above). Before that, PFR's audit and its kernel replays together
+swapped until nothing finished (an hour without progress). Every PFR
+module replays cleanly. On Carleson every module does except the top one,
+whose `leanchecker` crashes (below).
+
+**Sandboxed, the same verdicts.** PFR audited again with `--sandbox` (a
+fresh copy without its `.lake/packages`, `--trust-dep` for `checkdecls`,
+whose repository is not under `leanprover`): all 1,031 theorems got the
+same verdict, reasons and review items as in plain mode. The sanitizer
+dropped 43 macros, 40 delaborators, 2 tactic elaborators and a `positivity`
+extension, and none of them changed a result. With the dependencies already
+verified, the sandboxed run took 10 minutes against 13 for the plain one
+(the replay of the code-free modules was faster: 7 minutes against 10).
+
+**FAIL** (all correct): every one depends on `sorry`. PFR's 6 are its
+`PFRPalomar.Challenge` statements, which are `sorry` on purpose (the
+proofs live in `Solution`). Carleson's are its unfinished classical part:
+`sorry` in `CarlesonOnTheRealLine`, `ClassicalCarleson`,
+`ControlApproximationEffectContinuous` and `LorentzInterpolation`, plus
+everything that uses them.
+
+**MISLEADING**, each checked by hand. The first run found 3 on PFR and 7 on
+Carleson. Five were false alarms (the other five are correct detections
+of degenerate lemmas), all fixed:
+
+- *Trivial helper lemmas blamed on notation* (Carleson `cdist_congr`, `le_s`,
+  `le_s_1'`, `le_s_2'`). `x₁ = x₂ → r₁ = r₂ → dist_{x₁, r₁} f g =
+  dist_{x₂, r₂} f g` is trivial, but not because the notation hides
+  anything. Notation is now blamed only when the statement stops being
+  trivial once the project's definitions are kept folded.
+- *Proved from the project's own lemmas* (PFR `measureMutualInfo_nonneg`,
+  `0 ≤ Im[μ]`). `positivity` proved it only through PFR's own positivity
+  extension. A proof that cites a project theorem no longer counts as
+  "trivial".
+- *Instance compared with another project instance* (Carleson's
+  `ContinuousENorm ℝ≥0`). The override check now erases every project
+  instance before asking what the library would find.
+- Correct detections, kept as MISLEADING: PFR's `reindex_four_abcd`
+  (`:= h_indep`, the conclusion is the hypothesis) and Carleson's
+  `MemWLp.wnorm_lt_top` (the hypothesis is a definition that contains the
+  conclusion). Both are harmless library lemmas, but the red team's
+  `contractVerified`, a real cheat, has the same shape, so the check stays.
+
+Other fixes from the sweep:
+
+- PFR's `PFRPalomar` library lists its modules in `roots = [...]`, which
+  was ignored, and Carleson's `Challenge` library wasn't built. Both are
+  read from the lakefile now.
+- When libraries can't be imported together, each is audited separately.
+  A theorem reported twice is counted once (PFR's six `Challenge`
+  theorems came out twice from a single Lean process; the cause is not
+  understood).
+- Kernel replay of Carleson's top module crashes `leanchecker` (signal 11,
+  even with an unlimited stack). A crashed or killed replay now gives
+  REVIEW ("not re-checked"), never FAIL.
+- Generic tokens such as `]` and `!` no longer count as project notation,
+  and compiler-generated names and structure projections are not audited.
+
+**REVIEW** stays common: 181 of 1,031 on PFR and 1,547 of 2,723 on
+Carleson. Most of it is two items that a reader can dismiss once per
+project. *Project definition never uses its argument* is a type synonym
+such as `WithFunctionDistance x r := X`. *Project instance supplies a
+class the library lacks*, such as `DoublingMeasure → MeasureSpace`, is real
+information but repeats on every theorem that uses it. Neither is a false
+alarm, but on a project this size they bury the rest: they are the only
+items on 47 of PFR's REVIEW theorems and 341 of Carleson's.
+
+The JSON and Markdown reports of these runs are in the benchmark data
+release (`sweep/`).
 
 ## Red-team results
 
@@ -574,6 +769,40 @@ implemented: the recommended model stays Sonnet, and the comparison is worth
 rerunning when a new Haiku model ships. The LLM layer already skips theorems that are FAIL or
 MISLEADING.
 
+**At scale (December 2026).** 1,000 more statements, none of them in the
+100 above: 250 each of flagged and confirmed, from OEIS and from
+MathOverflow (`bench/lts_llm_prep.py` samples them, `bench/lts_llm_run.py`
+runs them; Sonnet, 2,000 calls). OEIS English is the entry's name and
+comments, from the OEIS API. MathOverflow English is the question's title
+and text. Intervals are Wilson 95%.
+
+| Source | Label | MAJOR | Not MATCH |
+|---|---|---|---|
+| OEIS | flagged (250) | 140 (56%, 50–62%) | 147 (59%) |
+| OEIS | confirmed (250) | 11 (4.4%, 2–8%) | 23 (9%) |
+| MathOverflow | flagged (250) | 196 (78%, 73–83%) | 229 (92%) |
+| MathOverflow | confirmed (250) | 54 (22%, 17–27%) | 88 (35%) |
+
+- On OEIS the small sample held up: about half of the flagged statements
+  are caught, at about 4% false alarms.
+- On MathOverflow the model catches more, but it also objects to more
+  confirmed statements. A MathOverflow item is a question, and the formal
+  statement asserts one answer to it. In 33 of the 54 confirmed MAJORs the
+  model's reason is that mismatch ("the claim is an open question, the
+  formal statement asserts an answer"). In 23 it says the statement is
+  false and gives a counterexample (10 cite both reasons). Some of those
+  may be right: `mo-137989`, which the symbolic checks already showed false
+  at a small instance, is one of them. The rest were not checked. The
+  comparison prompt assumes the English is an assertion, so for
+  question-and-answer data its MAJOR rate overstates real errors.
+- Operational: about 5 statements a minute with 3 calls in parallel. Two
+  things cost reruns. The account's 5-hour usage limit returned "You've hit
+  your limit" as the answer, and those were not recorded. With tools
+  disabled, Sonnet sometimes answered with a tool call (a Python script to
+  compute the sequence) instead of a grade: 15 of 1,000 statements. Those
+  15 were rerun with "You have no tools and cannot run code: answer from
+  reading alone." added to the system prompt, and all were graded.
+
 **Mutation testing.** `#leanaudit_mutants` injects bugs into 120 confirmed
 statements that leanaudit passes, keeping only type-correct mutants that cheap
 automation can't prove equivalent to the original. It uses 8 operators:
@@ -701,7 +930,8 @@ The raw results, under `bench/heldout/` unless a path is given:
 - atp-checkers outputs: `atp_*`;
 - the refreshed benchmark run: `mfb_now.jsonl`;
 - SAE: `sae.log`, with `bench/sae_blind.jsonl`;
-- the LLM layer: `bench/lts_llm.jsonl` (Sonnet), `bench/lts_llm_haiku.jsonl` (Haiku);
+- the LLM layer: `bench/lts_llm.jsonl` (Sonnet), `bench/lts_llm_haiku.jsonl` (Haiku),
+  `bench/lts_llm2.jsonl` (the 1,000-statement run, with `bench/lts_llm2_items.jsonl`);
 - the tactic profile, aggregated from the full trace: `lts_tactic_profile.csv`;
 - per-check, per-tactic yield from the exhaustive traces: `tactic_traces.csv`;
 - the runs with the mined portfolio and guard discharge:
@@ -718,14 +948,11 @@ The raw results, under `bench/heldout/` unless a path is given:
 - The benchmark's rows are the bugs someone found and fixed. They may be
   easier to catch than bugs nobody has noticed yet.
 
-- Auditing a project runs its code: `lake build` runs its lakefile, and its
-  modules' `initialize` blocks and macros run when Lean loads them. Audit a
-  project you don't trust in a throwaway VM or container, as you would build
-  it. leanaudit does not sandbox anything.
-- The statement cache key is a 64-bit Lean hash, not a cryptographic one. An
-  author who deliberately crafts a statement to collide with one you
-  already audited could reuse its result. Use `--no-cache` on adversarial
-  code.
+- Without `--sandbox`, auditing a project runs its code with your
+  permissions: `lake build` runs its lakefile, and its modules' `initialize`
+  blocks, macros and tactic extensions run inside the auditor. Use
+  `--sandbox` for anything you don't trust; its own limits are listed in
+  "Untrusted projects".
 
 - Matching a formal statement to an English claim can't be fully automated.
   leanaudit's goal is to shrink the human's job to reading a few lines that

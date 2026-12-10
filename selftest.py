@@ -11,8 +11,10 @@ Mathlib imported, the Mathlib tactics in the batteries take part too.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -167,6 +169,10 @@ EXPECT = {
 }
 
 # structure-aware equivalence: (A, B) -> expected result
+# SHA-256 padding edge cases (55/56/63/64/65 bytes) and multi-byte UTF-8
+SHA_VECTORS = ["", "abc", "a" * 55, "a" * 56, "a" * 63, "a" * 64, "a" * 65, "a" * 119, "a" * 120,
+               "∀ n : ℕ, n + 0 = n", 'quote " and \\ backslash']
+
 SAE_EXPECT = {
     ("sae_a", "sae_b"): "equivalent",
     ("sae_a", "sae_c"): "inconclusive",
@@ -247,7 +253,8 @@ def run(project: Path, imports: list[str]) -> list[str]:
     # streams one file per theorem, and recomputes the proof facts (`c_sorry` still uses sorry)
     many = names[:-1]
     keys = {n: (reports.get(n) or {}).get("cacheKey") for n in many}
-    if not all(keys.values()) or len(set(keys.values())) < len(set(keys)) - 2:
+    if not all(k and re.fullmatch(r"[0-9a-f]{64}", k) for k in keys.values()) \
+            or len(set(keys.values())) < len(set(keys)) - 2:
         failures.append(f"cache: missing or colliding statement keys: {keys}")
     else:
         kf, stream = work / "selftest-keys.txt", work / "selftest-stream"
@@ -260,7 +267,9 @@ def run(project: Path, imports: list[str]) -> list[str]:
         header = leanaudit.core_header(project, imports, core, env)
         f2 = work / "SelfTestCached.lean"
         f2.write_text(header + "set_option autoImplicit false\nset_option relaxedAutoImplicit false\n" + CASES
-                      + "\n#leanaudit_many " + " ".join(f"SelfTest.{n}" for n in many) + "\n", encoding="utf-8")
+                      + "\n#leanaudit_many " + " ".join(f"SelfTest.{n}" for n in many) + "\n"
+                      + "".join(f"#leanaudit_sha256 {leanaudit.lean_str(v)}\n" for v in SHA_VECTORS),
+                      encoding="utf-8")
         p2 = subprocess.run([leanaudit.lake(), "env", "lean", str(f2.relative_to(project))], cwd=project,
                             capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
                             timeout=1800)
@@ -269,6 +278,11 @@ def run(project: Path, imports: list[str]) -> list[str]:
         stale = [r["theoremName"] for r in again
                  if not r.get("cached") or r.get("cacheKey") != keys.get(r["theoremName"].split(".")[-1])]
         streamed = len(list(stream.glob("*.json")))
+        # the cache key's SHA-256, against Python's on the padding edge cases and non-ASCII text
+        digests = re.findall(r"LEANAUDIT_SHA256 ([0-9a-f]+)", p2.stdout)
+        want = [hashlib.sha256(v.encode("utf-8")).hexdigest() for v in SHA_VECTORS]
+        if digests != want:
+            failures.append(f"sha256: Lean gave {digests}, expected {want}")
         sorry = next((r for r in again if r["theoremName"].endswith(".c_sorry")), {})
         if len(again) != len(many) or stale or streamed != len(many) or not sorry.get("usesSorry"):
             failures.append(f"cache: {len(again)} reports, not cached: {stale[:5]}, streamed {streamed}, "
@@ -305,7 +319,7 @@ def main() -> None:
     project = Path(sys.argv[1]).resolve()
     imports = sys.argv[2:]
     fails = run(project, imports)
-    total = len(EXPECT) + 2 + 3 + 1 + 1 + 1
+    total = len(EXPECT) + 2 + 3 + 1 + 1 + 1 + 1
     if fails:
         print(f"SELFTEST FAILED ({len(fails)} of {total} checks):")
         for f in fails:

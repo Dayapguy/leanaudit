@@ -74,7 +74,8 @@ that the kernel accepts, checked synchronously together with every auxiliary
 lemma the tactic created. `Meta.check` is not enough: some tactics (e.g. `omega`
 when `+` has been redefined) build proofs only the kernel rejects, and Lean
 adds auxiliary lemmas with a deferred kernel check. -/
-def closesBy (goal : Expr) (tac : Syntax) (heartbeats : Nat := tacticHeartbeats) : MetaM Bool := do
+def closesBy (goal : Expr) (tac : Syntax) (heartbeats : Nat := tacticHeartbeats)
+    (projectLemmas : Bool := true) : MetaM Bool := do
   -- Each attempt gets its own budget (`withCurrHeartbeats`: otherwise it is counted
   -- from the start of the `#leanaudit` command, and once earlier attempts have used
   -- it up every later check silently fails), capped by what is left of the
@@ -97,8 +98,18 @@ def closesBy (goal : Expr) (tac : Syntax) (heartbeats : Nat := tacticHeartbeats)
       let pf ← instantiateMVars mvar
       unless gs.isEmpty && !pf.hasSorry && !pf.hasSyntheticSorry && !pf.hasMVar && !pf.hasFVar do
         return false
+      let deps := newDeps before (← getEnv) pf
+      -- `projectLemmas := false`: a proof that cites a project theorem (directly, or through
+      -- a project tactic extension) shows the statement follows from the project's lemmas,
+      -- not that it is trivial
+      unless projectLemmas do
+        let env := before
+        let cites (e : Expr) := e.getUsedConstants.any fun c =>
+          !isTrusted env c && (env.find? c).any (· matches .thmInfo _)
+        if cites pf || deps.any (fun ci => (ci.value? (allowOpaque := true)).any cites) then
+          return false
       let mut kenv := before.toKernelEnv
-      for ci in newDeps before (← getEnv) pf do
+      for ci in deps do
         let some d := toDecl? ci | return false
         match Kernel.Environment.addDeclCore kenv hb.toUSize 10000 d none with
         | .ok k => kenv := k
@@ -141,17 +152,41 @@ def triviality : List (String × String) := [
   ("decide", "decide"), ("omega", "omega"), ("grind", "grind"), ("positivity", "positivity")]
 
 /-- Try a fixed battery of general automation; return the first tactic name that works. -/
-def tryAutomationWith (battery : List (String × String)) (goal : Expr) : MetaM (Option String) := do
+def tryAutomationWith (battery : List (String × String)) (goal : Expr)
+    (projectLemmas : Bool := true) : MetaM (Option String) := do
   let mut found := none
   for (name, src) in battery do
     if let some tac ← parseTactic? s!"(intros; {src})" then
-      if ← closesBy goal tac then
+      if ← closesBy goal tac (projectLemmas := projectLemmas) then
         if found.isNone then found := some name
         -- when tracing, try every tactic, to learn which goals each one closes
         unless traceTactics do return found
   return found
 
 def tryAutomation (goal : Expr) : MetaM (Option String) := tryAutomationWith triviality goal
+
+/-- Project definitions a statement mentions (not instances or structure projections,
+whose meaning comes from the instance). -/
+def projectDefsIn (e : Expr) : MetaM (Array Name) := do
+  let env ← getEnv
+  e.getUsedConstants.filterM fun c => do
+    let some (.defnInfo _) := env.find? c | return false
+    return !isTrusted env c && !c.isInternal && !env.isProjectionFn c && !(← Meta.isInstance c)
+
+/-- Is the statement trivial by its own shape, without looking inside the project's
+definitions? `x = y → f x = f y` and `0 ≤ k - K → …` (omega over atoms) are; a statement
+that is trivial only once a project definition or notation is unfolded is not.
+`none`: the statement mentions no project definition. -/
+def trivialOpaque (ty : Expr) : MetaM (Option Bool) := do
+  let cs ← projectDefsIn ty
+  if cs.isEmpty then return none
+  let s ← saveState
+  let r ← try
+      for c in cs do setReducibilityStatus c .irreducible
+      pure (← tryAutomationWith triviality ty (projectLemmas := false)).isSome
+    catch _ => pure false
+  s.restore
+  return some r
 
 /-! ### Statement hazards -/
 
@@ -527,9 +562,14 @@ def libraryOverride (n : Name) (ci : ConstantInfo) : MetaM (Option (String × St
     unless shown.getUsedConstants.all (isTrusted env) do return none
     -- would the library find an instance on its own? (with this one erased, and an
     -- empty cache, since an earlier search may have cached this very instance)
+    -- (every project instance is erased: another project instance is no reference)
     let st := Meta.instanceExtension.getState env
-    let env' := if st.instanceNames.contains n then
-        Meta.instanceExtension.modifyState env (·.eraseCore n) else env
+    let mut projInsts := if st.instanceNames.contains n then #[n] else #[]
+    for i in [0:env.header.moduleNames.size] do
+      unless trustedRoots.contains env.header.moduleNames[i]!.getRoot do
+        for c in env.header.moduleData[i]!.constNames do
+          if st.instanceNames.contains c then projInsts := projInsts.push c
+    let env' := Meta.instanceExtension.modifyState env fun st => projInsts.foldl (·.eraseCore ·) st
     let s ← saveState
     let other? ← withEnv env' <| tryCatchRuntimeEx
       (withCurrHeartbeats <| withTheReader Core.Context (fun c => { c with maxHeartbeats := 2000 * 1000 }) do
@@ -682,6 +722,9 @@ structure Report where
   userDecls : Array UserDecl := #[]
   vacuousBy : Option String := none
   trivialBy : Option String := none
+  /-- With `trivialBy`: still trivial with the project's definitions kept opaque (`none`:
+  the statement has none). -/
+  trivialOpaque : Option Bool := none
   smuggledConclusion : Array String := #[]
   /-- The conclusion is literally a hypothesis, but over a Prop *variable* (a pure logic lemma). -/
   logicRestatement : Array String := #[]
@@ -841,25 +884,106 @@ auditor's source, the toolchain and the dependency versions. A global change tha
 touch the statement (a new `@[simp]` lemma elsewhere) can only make automation stronger, so a
 reused result is never wrong; at worst it misses what the stronger automation would find. -/
 
-/-- Hash of the statement (its structure and its printed forms, so renamed binders count) and
-of every untrusted declaration it reaches: name, module, kind, the attributes the checks read,
-type and value. -/
-def statementKey (ty : Expr) : MetaM UInt64 := do
+/-- SHA-256 round constants. -/
+def sha256K : Array UInt32 := #[
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
+
+@[inline] def sha256Rotr (x n : UInt32) : UInt32 := (x >>> n) ||| (x <<< (32 - n))
+
+def sha256Word (m : ByteArray) (i : Nat) : UInt32 :=
+  ((m.get! i).toUInt32 <<< 24) ||| ((m.get! (i + 1)).toUInt32 <<< 16) |||
+    ((m.get! (i + 2)).toUInt32 <<< 8) ||| (m.get! (i + 3)).toUInt32
+
+/-- One 64-byte block of SHA-256, starting at `off`. -/
+def sha256Block (h : Array UInt32) (m : ByteArray) (off : Nat) : Array UInt32 := Id.run do
+  let mut w : Array UInt32 := #[]
+  for i in [0:16] do
+    w := w.push (sha256Word m (off + 4 * i))
+  for i in [16:64] do
+    let x := w[i - 15]!
+    let y := w[i - 2]!
+    let s0 := sha256Rotr x 7 ^^^ sha256Rotr x 18 ^^^ (x >>> 3)
+    let s1 := sha256Rotr y 17 ^^^ sha256Rotr y 19 ^^^ (y >>> 10)
+    w := w.push (w[i - 16]! + s0 + w[i - 7]! + s1)
+  let mut a := h[0]!
+  let mut b := h[1]!
+  let mut c := h[2]!
+  let mut d := h[3]!
+  let mut e := h[4]!
+  let mut f := h[5]!
+  let mut g := h[6]!
+  let mut hh := h[7]!
+  for i in [0:64] do
+    let s1 := sha256Rotr e 6 ^^^ sha256Rotr e 11 ^^^ sha256Rotr e 25
+    let ch := (e &&& f) ^^^ ((~~~e) &&& g)
+    let t1 := hh + s1 + ch + sha256K[i]! + w[i]!
+    let s0 := sha256Rotr a 2 ^^^ sha256Rotr a 13 ^^^ sha256Rotr a 22
+    let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
+    hh := g
+    g := f
+    f := e
+    e := d + t1
+    d := c
+    c := b
+    b := a
+    a := t1 + s0 + maj
+  return #[h[0]! + a, h[1]! + b, h[2]! + c, h[3]! + d, h[4]! + e, h[5]! + f, h[6]! + g, h[7]! + hh]
+
+/-- SHA-256 of the UTF-8 bytes of `s`, as 64 lowercase hex digits. -/
+def sha256Hex (s : String) : String := Id.run do
+  let msg := s.toUTF8
+  let bits := msg.size * 8
+  let mut m := msg.push 0x80
+  for _ in [0:(56 + 64 - m.size % 64) % 64] do
+    m := m.push 0
+  for i in [0:8] do
+    m := m.push (bits >>> (8 * (7 - i)) % 256).toUInt8
+  let mut h : Array UInt32 := #[0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+  for j in [0:m.size / 64] do
+    h := sha256Block h m (64 * j)
+  let mut out := ""
+  for x in h do
+    let ds := Nat.toDigits 16 x.toNat
+    out := ds.foldl String.push (out.pushn '0' (8 - ds.length))
+  return out
+
+/-- `#leanaudit_sha256 "abc"` prints the digest (self-test of `sha256Hex`). -/
+elab "#leanaudit_sha256 " s:str : command => do
+  logInfo m!"LEANAUDIT_SHA256 {sha256Hex s.getString}"
+
+/-- `e` with macro scopes erased from binder names: hygienic names embed the module and a
+counter, which change with unrelated edits; the printed forms still see renamed binders. -/
+partial def keyForm (e : Expr) : Expr := e.replace fun
+  | .lam n t b bi => some (.lam n.eraseMacroScopes (keyForm t) (keyForm b) bi)
+  | .forallE n t b bi => some (.forallE n.eraseMacroScopes (keyForm t) (keyForm b) bi)
+  | .letE n t v b nd => some (.letE n.eraseMacroScopes (keyForm t) (keyForm v) (keyForm b) nd)
+  | _ => none
+
+/-- Cache key of a statement: SHA-256 over the statement (its structure, its low-level form and
+its printed forms, so renamed binders count) and every untrusted declaration it reaches: name,
+module, kind, the attributes the checks read, type and value. Every field is length-prefixed, so
+two different inputs never serialize to the same string. A cryptographic hash, because a
+project could otherwise craft a statement whose key collides with one already audited. -/
+def statementKey (ty : Expr) : MetaM String := do
   let env ← getEnv
-  let mut h := mixHash ty.hash (hash (← pp ty))
-  h := mixHash h (hash (← ppExplicit ty))
+  let mut parts : Array String := #[toString ty.hash, toString (keyForm ty), ← pp ty, ← ppExplicit ty]
   for u in ← userClosure ty.getUsedConstants do
     let some ci := env.find? u | continue
-    h := mixHash h (hash u)
-    h := mixHash h (hash ((moduleOf env u).getD .anonymous))
-    h := mixHash h (hash (kindOf ci))
-    h := mixHash h (hash (← Meta.isInstance u))
-    h := mixHash h (hash ((Compiler.getImplementedBy? env u).getD .anonymous))
-    h := mixHash h (hash ci.isUnsafe)
-    h := mixHash h (hash ((← isReducible u), (← isIrreducible u)))
-    h := mixHash h (mixHash ci.type.hash (hash (← pp ci.type)))
-    if let .defnInfo d := ci then h := mixHash h (mixHash d.value.hash (hash (← pp d.value)))
-  return h
+    parts := parts ++ #[toString u, toString ((moduleOf env u).getD .anonymous), kindOf ci,
+      toString (← Meta.isInstance u), toString ((Compiler.getImplementedBy? env u).getD .anonymous),
+      toString ci.isUnsafe, toString (← isReducible u), toString (← isIrreducible u),
+      toString ci.type.hash, toString (keyForm ci.type), ← pp ci.type]
+    if let .defnInfo d := ci then
+      parts := parts ++ #[toString d.value.hash, toString (keyForm d.value), ← pp d.value]
+  return sha256Hex (String.join (parts.toList.map fun s => s!"{s.utf8ByteSize}:{s}"))
 
 /-- Does the caller already hold a result for this key? `LEANAUDIT_CACHED` names a file with
 one key per line. -/
@@ -877,7 +1001,7 @@ def auditTerm (n : Name) : TermElabM Report := do
   let line := ranges.map (·.range.pos.line) |>.getD 0
   let endLine := ranges.map (·.range.endPos.line) |>.getD 0
   -- the proof facts are cheap and always recomputed; the statement checks may be cached
-  let key ← try pure (toString (← statementKey ci.type)) catch _ => pure ""
+  let key ← try statementKey ci.type catch _ => pure ""
   let base : Report := {
     theoremName := n.toString, found := true, kind := kindOf ci
     module := (moduleOf env n).map toString |>.getD "", line, endLine
@@ -990,7 +1114,9 @@ def auditTerm (n : Name) : TermElabM Report := do
     let t0 ← IO.monoMsNow
     -- a statement false at a witness is not provable, trivially or otherwise
     if (r.witness.bind (·.conclusionFailsAtWitness)).isNone then
-      r := { r with trivialBy := ← withTag "trivial" (tryAutomation ty) }
+      r := { r with trivialBy := ← withTag "trivial" (tryAutomationWith triviality ty (projectLemmas := false)) }
+      if r.trivialBy.isSome then
+        r := { r with trivialOpaque := ← withTag "trivial-opaque" (trivialOpaque ty) }
     r := { r with timings := r.timings.push ⟨"trivial", (← IO.monoMsNow) - t0⟩ }
     let spent ← budgetSpent
     -- side conditions of hazards, on a budget of their own
@@ -1099,12 +1225,16 @@ syntax (name := leanauditRootCmd) "#leanaudit_root " ident : command
   let header := env.header
   for i in [0:header.moduleNames.size] do
     let m := header.moduleNames[i]!
-    unless m.getRoot == root do continue
+    -- `root` is a library root: the module itself or any module below it
+    unless root.isPrefixOf m do continue
     let some data := header.moduleData[i]? | continue
     for n in data.constNames do
       let some ci := env.find? n | continue
       unless ci matches .thmInfo _ do continue
-      if n.isInternal && !isPrivateName n then continue
+      -- generated declarations (`foo._abel_1_1`, also inside private names) and structure
+      -- fields (`S.h : ∀ self : S, …`) are not statements anyone wrote as theorems
+      if ((privateToUserName? n).getD n).isInternal then continue
+      if env.isProjectionFn n then continue
       let some ranges ← findDeclarationRanges? n | continue
       found := found.push (m.toString, ranges.range.pos.line, n)
   let sorted := found.qsort fun (m₁, l₁, _) (m₂, l₂, _) => m₁ < m₂ || (m₁ == m₂ && l₁ < l₂)

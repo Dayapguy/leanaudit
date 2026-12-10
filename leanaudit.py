@@ -113,11 +113,18 @@ def notation_tokens(hits: list[SourceHit]) -> dict[str, SourceHit]:
     toks: dict[str, SourceHit] = {}
     for h in hits:
         if h.rule in NOTATION_RULES:
-            for atom in re.findall(r'"([^"]+)"', h.text):
-                atom = atom.strip()
-                if len(atom) >= 2 or not atom.isalnum():
-                    toks.setdefault(atom, h)
+            # one distinctive atom per notation: the first that is not core punctuation.
+            # `"]"` in `"I[" X " : " Y "]"` is in nearly every statement; `"I["` is not
+            atoms = [a.strip() for a in re.findall(r'"([^"]+)"', h.text)]
+            atom = next((a for a in atoms if a and a not in CORE_PUNCT), None)
+            if atom and (len(atom) >= 2 or not atom.isalnum()):
+                toks.setdefault(atom, h)
     return toks
+
+
+# tokens of core Lean syntax: finding one in a statement says nothing about project notation
+CORE_PUNCT = {"(", ")", "[", "]", "{", "}", ",", ":", ";", ".", "|", "!", "?", "@", "#", "$", "_",
+              "=>", ":=", "←", "→", "↦", "⟨", "⟩", "·"}
 
 
 def source_scan(project: Path) -> list[SourceHit]:
@@ -155,6 +162,265 @@ def run(cmd: list[str], cwd: Path, timeout: int, env: dict | None = None) -> sub
                           errors="replace", timeout=timeout, env=env)
 
 
+# ---------------------------------------------------------------- sandbox (--sandbox)
+#
+# Auditing a project runs its code: its lakefile, and its macros, elaborators, tactic extensions
+# and initializers whenever Lean loads its modules. That code could read the auditor's files,
+# use the network, or change the audit's own results from inside the Lean process. --sandbox:
+#
+# - Every process that may run project code (the build, random testing) runs in bubblewrap:
+#   no network, an empty home directory, the system read-only, only the project writable.
+# - Dependencies come only from official repositories (github.com/leanprover,
+#   github.com/leanprover-community, or --trust-dep), at a commit on one of the repository's
+#   branches or tags. They are fetched and built outside the project, in
+#   ~/.cache/leanaudit/deps, and mounted read-only. The toolchain must be an official release.
+# - The auditor itself (statement checks, kernel replay, probes) imports sanitized copies of
+#   the project's modules (LeanAuditSanitize.lean): every declaration, but no compiled code,
+#   syntax, macros, elaborators, initializers or tactic extensions. No project code runs in it.
+
+OFFICIAL_DEPS = re.compile(r"^https://github\.com/(leanprover|leanprover-community)/[\w.-]+$")
+OFFICIAL_TOOLCHAIN = re.compile(r"^leanprover/lean4(-nightly)?:[\w.+-]+$")
+DEPS_CACHE = Path(os.environ.get("LEANAUDIT_DEPS_CACHE", Path.home() / ".cache" / "leanaudit" / "deps"))
+APPARMOR_HINT = ("On Ubuntu 23.10 and later, AppArmor blocks unprivileged user namespaces by default; "
+                 "allow them for bubblewrap with the profile shown in the README (--sandbox section).")
+
+
+def lean_bin() -> str:
+    """elan's `lean` next to `lake`; it picks the toolchain from the working directory."""
+    p = Path(lake())
+    return str(p.with_name("lean" + p.suffix))
+
+
+@dataclass
+class Sandbox:
+    project: Path
+    prefix: Path                       # the toolchain: bin/lean, bin/lake, bin/leanchecker
+    bwrap: str = "bwrap"
+    packages: Path | None = None       # verified dependencies, mounted read-only at .lake/packages
+    sanitized: Path | None = None      # sanitized copies of the project's modules
+    deps: list = field(default_factory=list)       # (name, url, rev)
+    dropped: dict = field(default_factory=dict)    # extension -> entries the sanitizer removed
+
+    def dep_libs(self) -> list[str]:
+        if not self.packages:
+            return []
+        return [str(self.project / ".lake" / "packages" / d.name / ".lake" / "build" / "lib" / "lean")
+                for d in sorted(self.packages.iterdir()) if d.is_dir()]
+
+    def wrap(self, argv: list[str], env: dict | None = None, lean_path: list[str] | None = None,
+             rw: tuple = ()) -> list[str]:
+        """`argv` inside bubblewrap: no network, the system read-only, home and other users'
+        files hidden, only the project (and `rw`) writable, a clean environment."""
+        home = Path.home()
+        a = [self.bwrap, "--die-with-parent", "--new-session", "--unshare-all",
+             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run"]
+        for d in ("/home", "/root", "/mnt", "/media", "/srv"):
+            if os.path.isdir(d):
+                a += ["--tmpfs", d]
+        if not str(home).startswith(("/home/", "/root")):
+            a += ["--tmpfs", str(home)]
+        elan = Path(os.environ.get("ELAN_HOME", home / ".elan"))
+        for d in (elan, HERE, CORE_CACHE):
+            if d.exists():
+                a += ["--ro-bind", str(d), str(d)]
+        a += ["--bind", str(self.project), str(self.project)]
+        if self.packages:
+            a += ["--ro-bind", str(self.packages), str(self.project / ".lake" / "packages")]
+        if self.sanitized:
+            a += ["--ro-bind", str(self.sanitized), str(self.sanitized)]
+        for d in rw:
+            a += ["--bind", str(d), str(d)]
+        path = f"{self.prefix / 'bin'}:{elan / 'bin'}:/usr/local/bin:/usr/bin:/bin"
+        a += ["--clearenv", "--setenv", "HOME", str(home), "--setenv", "PATH", path, "--setenv", "LANG", "C.UTF-8"]
+        if lean_path is not None:
+            a += ["--setenv", "LEAN_PATH", os.pathsep.join(lean_path)]
+        for k, v in (env or {}).items():
+            if k.startswith("LEANAUDIT_"):
+                a += ["--setenv", k, v]
+        return a + ["--chdir", str(self.project), "--", *argv]
+
+    def lean(self, args: list[str], env: dict | None, code: bool = False) -> list[str]:
+        """The toolchain's `lean` in the sandbox, on the sanitized modules, or with `code` on the
+        project's own build (random testing, which runs the project's compiled code by design)."""
+        base = str(self.project / ".lake" / "build" / "lib" / "lean") if code else str(self.sanitized)
+        extra = [d for d in (env or {}).get("LEAN_PATH", "").split(os.pathsep) if d]
+        return self.wrap([str(self.prefix / "bin" / "lean"), *args], env, [base, *self.dep_libs(), *extra])
+
+    def sanitize(self, timeout: int) -> None:
+        build = self.project / ".lake" / "build" / "lib" / "lean"
+        mods = sorted(".".join(f.relative_to(build).with_suffix("").parts) for f in build.rglob("*.olean"))
+        out = Path(tempfile.mkdtemp(prefix="leanaudit-sanitized-"))
+        argv = [str(self.prefix / "bin" / "lean"), "--run", str(HERE / "LeanAuditSanitize.lean"),
+                str(build), str(out), *mods]
+        p = run(self.wrap(argv, lean_path=[], rw=(out,)), self.project, timeout)
+        done = set()
+        for line in p.stdout.splitlines():
+            if line.startswith("{"):
+                d = json.loads(line)
+                done.add(d["module"])
+                for k, n in d["dropped"].items():
+                    self.dropped[k] = self.dropped.get(k, 0) + n
+        if p.returncode != 0 or done != set(mods):
+            shutil.rmtree(out, ignore_errors=True)
+            sys.exit("error: --sandbox: sanitizing the project's modules failed:\n" + (p.stdout + p.stderr)[-2000:])
+        self.sanitized = out
+
+
+def norm_url(u: str) -> str:
+    return re.sub(r"\.git$", "", u.strip().rstrip("/"))
+
+
+def verify_rev(url: str, rev: str, timeout: int) -> str | None:
+    """None if `rev` is on a branch or tag of the repository at `url`, else the reason.
+    GitHub serves any commit of a repository's fork network by hash, so a manifest can name a
+    commit from somebody's fork under the official URL; this check rules that out."""
+    ok = DEPS_CACHE / "verified.txt"
+    if ok.exists() and f"{url} {rev}" in ok.read_text(encoding="utf-8").splitlines():
+        return None
+    git = shutil.which("git")
+    if not git:
+        return "git not found"
+    DEPS_CACHE.mkdir(parents=True, exist_ok=True)
+    d = DEPS_CACHE / "git" / hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+    if not d.exists():
+        tmp = d.with_name(d.name + ".tmp")
+        shutil.rmtree(tmp, ignore_errors=True)
+        c = run([git, "clone", "--bare", "--filter=tree:0", "--quiet", url, str(tmp)], DEPS_CACHE, timeout)
+        if c.returncode:
+            return "git clone failed: " + c.stderr.strip()[-300:]
+        os.replace(tmp, d)
+    else:
+        run([git, "-C", str(d), "fetch", "--quiet", "--filter=tree:0", url,
+             "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"], DEPS_CACHE, timeout)
+    # only commits reachable from the repository's own refs (commit objects are all local)
+    reach = run([git, "-C", str(d), "rev-list", "--branches", "--tags"], DEPS_CACHE, timeout)
+    if rev not in reach.stdout.split():
+        return "not reachable from any branch or tag"
+    with open(ok, "a", encoding="utf-8") as fh:
+        fh.write(f"{url} {rev}\n")
+    return None
+
+
+def header_imports(text: str) -> list[str]:
+    """Modules imported by a Lean file's header."""
+    text = re.sub(r"/-.*?-/", " ", text, flags=re.S)
+    out = []
+    for line in text.splitlines():
+        line = line.split("--")[0].strip()
+        if not line or line == "module" or line.startswith("prelude"):
+            continue
+        m = re.match(r"^(?:public\s+|private\s+)?(?:meta\s+)?import\s+(?:all\s+)?(.+)$", line)
+        if not m:
+            break
+        out += [t.replace("«", "").replace("»", "") for t in m.group(1).split()]
+    return out
+
+
+def dep_imports(project: Path) -> list[str]:
+    """Modules the project imports from its dependencies."""
+    own, imported = set(), set()
+    for f in project.rglob("*.lean"):
+        rel = f.relative_to(project)
+        if rel.parts[0] in (".lake", ".leanaudit", "lake-packages") or f.name == "lakefile.lean":
+            continue
+        own.add(".".join(rel.with_suffix("").parts))
+        imported.update(header_imports(f.read_text(encoding="utf-8", errors="replace")))
+    return sorted(m for m in imported - own if m.split(".")[0] not in ("Init", "Std", "Lean", "Lake"))
+
+
+def trusted_deps(project: Path, trust: list[str], timeout: int) -> tuple[Path | None, list]:
+    """Verify the manifest's dependencies and build them outside the project, once per toolchain
+    and dependency set. Returns the packages directory to mount and the (name, url, rev) list."""
+    mf = project / "lake-manifest.json"
+    if not mf.exists():
+        return None, []
+    m = json.loads(mf.read_text(encoding="utf-8"))
+    pkgs = m.get("packages", [])
+    if not pkgs:
+        return None, []
+    if m.get("packagesDir", ".lake/packages") != ".lake/packages":
+        sys.exit("error: --sandbox: a custom packagesDir is not supported")
+    trusted = {norm_url(u) for u in trust}
+    deps = []
+    for pk in pkgs:
+        name, url, rev = pk.get("name", "?"), norm_url(pk.get("url", "")), pk.get("rev", "")
+        if pk.get("type") != "git":
+            sys.exit(f"error: --sandbox: dependency {name} is a {pk.get('type')} dependency; only git "
+                     "dependencies can be verified")
+        if not (OFFICIAL_DEPS.match(url) or url in trusted):
+            sys.exit(f"error: --sandbox: dependency {name} comes from {url}, which is not an official Lean "
+                     f"repository. Its code would run unsandboxed while it is built. Pass --trust-dep {url} "
+                     "to trust it.")
+        if not re.fullmatch(r"[0-9a-f]{40}", rev):
+            sys.exit(f"error: --sandbox: dependency {name} has no commit hash in lake-manifest.json")
+        why = verify_rev(url, rev, timeout)
+        if why:
+            sys.exit(f"error: --sandbox: dependency {name} at {rev[:12]} is not a commit of {url}: {why}")
+        deps.append((name, url, rev))
+    tc = (project / "lean-toolchain").read_text(encoding="utf-8").strip()
+    shadow = DEPS_CACHE / hashlib.sha256(json.dumps([tc, sorted(deps)]).encode("utf-8")).hexdigest()[:16]
+    if not (shadow / ".resolved").exists():
+        shadow.mkdir(parents=True, exist_ok=True)
+        (shadow / "lean-toolchain").write_text(tc + "\n", encoding="utf-8")
+        (shadow / "lakefile.toml").write_text('name = "leanaudit_deps"\n' + "".join(
+            f'\n[[require]]\nname = "{n}"\ngit = "{u}"\nrev = "{r}"\n' for n, u, r in deps), encoding="utf-8")
+        (shadow / "lake-manifest.json").write_text(json.dumps(
+            {**m, "name": "leanaudit_deps", "packages": [{**pk, "inherited": False} for pk in pkgs]}, indent=1),
+            encoding="utf-8")
+        mathlib = any(n.lower() == "mathlib" for n, _, _ in deps)
+        p = run([lake(), "exe", "cache", "get"] if mathlib else [lake(), "build"], shadow, timeout)
+        if p.returncode:
+            sys.exit("error: --sandbox: fetching the dependencies failed:\n" + (p.stdout + p.stderr)[-3000:])
+        (shadow / ".resolved").touch()
+    for n, _, rev in deps:
+        h = run(["git", "-C", str(shadow / ".lake" / "packages" / n), "rev-parse", "HEAD"], shadow, 60)
+        if h.stdout.strip() != rev:
+            sys.exit(f"error: --sandbox: dependency {n} is at {h.stdout.strip()[:12]} in {shadow}, "
+                     f"expected {rev[:12]}")
+    mods = dep_imports(project)
+    if mods:
+        p = run([lake(), "build", *mods], shadow, timeout)
+        if p.returncode:
+            sys.exit("error: --sandbox: building the dependency modules the project imports failed:\n"
+                     + (p.stdout + p.stderr)[-3000:])
+    return shadow / ".lake" / "packages", deps
+
+
+def setup_sandbox(project: Path, trust: list[str], timeout: int) -> Sandbox:
+    if not sys.platform.startswith("linux"):
+        sys.exit("error: --sandbox needs Linux with bubblewrap; on Windows use WSL2, on macOS a Linux VM")
+    bw = shutil.which("bwrap")
+    if not bw:
+        sys.exit("error: --sandbox needs bubblewrap (e.g. `sudo apt install bubblewrap`)")
+    t = run([bw, "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+             "true"], project, 60)
+    if t.returncode:
+        sys.exit(f"error: bubblewrap can't create a sandbox here: {t.stderr.strip()}\n{APPARMOR_HINT}")
+    tcf = project / "lean-toolchain"
+    tc = tcf.read_text(encoding="utf-8").strip() if tcf.exists() else ""
+    if not OFFICIAL_TOOLCHAIN.match(tc):
+        sys.exit(f"error: --sandbox runs only official Lean releases (leanprover/lean4:…), not {tc!r}")
+    elan = shutil.which("elan") or str(Path(lake()).with_name("elan"))
+    run([elan, "toolchain", "install", tc], project, timeout)
+    pre = run([lean_bin(), "--print-prefix"], project, 300)
+    prefix = Path(pre.stdout.strip())
+    if pre.returncode or not (prefix / "bin" / "lean").exists():
+        sys.exit(f"error: --sandbox: toolchain {tc} not found: {pre.stderr.strip()}")
+    sb = Sandbox(project, prefix, bwrap=bw)
+    sb.packages, sb.deps = trusted_deps(project, trust, timeout)
+    return sb
+
+
+SANDBOX: Sandbox | None = None
+
+
+def lean_argv(project: Path, args: list[str], env: dict | None, code: bool = False) -> list[str]:
+    """`lake env lean ARGS`, or with --sandbox the sandboxed toolchain `lean` (see `Sandbox.lean`)."""
+    if SANDBOX is None:
+        return [lake(), "env", "lean", *args]
+    return SANDBOX.lean(args, env, code)
+
+
 def lib_roots(project: Path) -> list[str]:
     roots: list[str] = []
     toml = project / "lakefile.toml"
@@ -162,13 +428,22 @@ def lib_roots(project: Path) -> list[str]:
         txt = toml.read_text(encoding="utf-8")
         for block in re.split(r"\n\s*\[\[", txt):
             if block.startswith("lean_lib]]") or "lean_lib]]" in block.split("\n")[0]:
+                # a library's modules are its `roots`, which default to its name
+                r = re.search(r"^\s*roots\s*=\s*\[([^\]]*)\]", block, re.M)
                 m = re.search(r'^\s*name\s*=\s*"([^"]+)"', block, re.M)
-                if m:
+                if r:
+                    roots += re.findall(r'"([^"]+)"', r.group(1))
+                elif m:
                     roots.append(m.group(1))
     lean = project / "lakefile.lean"
     if lean.exists():
-        roots += re.findall(r"^\s*lean_lib\s+«?([\w.]+)»?", lean.read_text(encoding="utf-8"), re.M)
-    return roots
+        txt = lean.read_text(encoding="utf-8")
+        for m in re.finditer(r"^\s*lean_lib\s+«?([\w.]+)»?(.*?)(?=^\S|\Z)", txt, re.M | re.S):
+            r = re.search(r"roots\s*:=\s*#\[([^\]]*)\]", m.group(2))
+            roots += re.findall(r"`«?([\w.]+)»?", r.group(1)) if r else [m.group(1)]
+    # a root below another root (`A.B` with `A`) would be audited twice
+    roots = list(dict.fromkeys(roots))
+    return [r for r in roots if not any(r.startswith(o + ".") for o in roots)]
 
 
 def core_source(trusted: list[str], tactic_heartbeats: int | None = None) -> str:
@@ -200,7 +475,8 @@ def precompiled_core(project: Path, core: str) -> Path | None:
     tmp = Path(tempfile.mkdtemp(dir=CORE_CACHE, prefix="build-"))
     try:
         (tmp / "LeanAuditCore.lean").write_text("import Lean\n" + core, encoding="utf-8")
-        p = run([lake(), "env", "lean", f"--root={tmp}", "-o", str(tmp / "LeanAuditCore.olean"),
+        # the auditor imports only Lean: the bare toolchain compiles it, no project code runs
+        p = run([lean_bin(), f"--root={tmp}", "-o", str(tmp / "LeanAuditCore.olean"),
                  str(tmp / "LeanAuditCore.lean")], project, 900)
         if p.returncode == 0 and (tmp / "LeanAuditCore.olean").exists():
             try:
@@ -270,7 +546,8 @@ def random_pass(project: Path, prefix: str, names: list[str], timeout: int, tag:
 
         # Plausible's compiled evaluation ignores heartbeats, so a slow test is stopped from
         # outside: kill Lean when one theorem has run for `per_theorem` seconds
-        proc = subprocess.Popen([lake(), "env", "lean", str(f.relative_to(project))], cwd=project,
+        proc = subprocess.Popen(lean_argv(project, [str(f.relative_to(project))], env or dict(os.environ),
+                                          code=True), cwd=project,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=os.name != "nt", env=env)
         t_start, last, last_change = time.monotonic(), (None, 0), time.monotonic()
@@ -317,7 +594,9 @@ RESULT_CACHE = Path(os.environ.get("LEANAUDIT_RESULT_CACHE", Path.home() / ".cac
 def cache_root(project: Path) -> Path:
     """The project's result cache. It lives in the user's own cache directory, never inside
     the project: an audited project could otherwise ship a forged cache next to its source."""
-    return RESULT_CACHE / hashlib.sha256(str(project.resolve()).encode("utf-8")).hexdigest()[:16]
+    d = hashlib.sha256(str(project.resolve()).encode("utf-8")).hexdigest()[:16]
+    # a run outside the sandbox may have executed project code that wrote its results
+    return RESULT_CACHE / (d + "-sandbox" if SANDBOX else d)
 
 
 def cache_salt(project: Path, core: str) -> str:
@@ -382,7 +661,7 @@ def lean_audit(project: Path, imports: list[str], theorems: list[str], roots: li
             seen.add(f.name)
             on_report(load_cached(cache_dir, r))
 
-    proc = subprocess.Popen([lake(), "env", "lean", str(audit_file.relative_to(project))], cwd=project,
+    proc = subprocess.Popen(lean_argv(project, [str(audit_file.relative_to(project))], env), cwd=project,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                             errors="replace", env=env)
     deadline = time.monotonic() + timeout
@@ -398,15 +677,36 @@ def lean_audit(project: Path, imports: list[str], theorems: list[str], roots: li
                 proc.communicate()
                 raise
     save_trace(stdout)
-    reports, other = [], []
+    reports, other, seen = [], [], set()
     for line in stdout.splitlines():
         if line.startswith("LEANAUDIT_JSON "):
-            reports.append(load_cached(cache_dir, json.loads(line[len("LEANAUDIT_JSON "):])))
+            r = json.loads(line[len("LEANAUDIT_JSON "):])
+            # one Lean environment can't hold two theorems of the same name, so a repeat is
+            # the same theorem reported twice (seen on PFR with Lean 4.37, whose
+            # `PFRPalomar.Challenge` theorems were each reported twice)
+            if r.get("theoremName") in seen:
+                continue
+            seen.add(r.get("theoremName"))
+            reports.append(load_cached(cache_dir, r))
         elif line.strip():
             other.append(line)
     proc = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
     log = "\n".join(other + [proc.stderr.strip()]).strip()
     if proc.returncode != 0 and not reports:
+        if not theorems and len(roots) > 1 and imports == roots and "already contains" in log:
+            # libraries that can't be imported together (Carleson's comparator `Challenge`
+            # restates the project's definitions): one Lean process per library
+            print("note: the libraries can't be imported together; auditing each separately", file=sys.stderr)
+            out, logs, seen = [], [], set()
+            for r in roots:
+                rs, lg = lean_audit(project, [r], [], [r], trusted, timeout, tactic_heartbeats, cache, on_report)
+                # a library that imports another one sees its theorems again
+                for x in rs:
+                    if (x["theoremName"], x.get("module")) not in seen:
+                        seen.add((x["theoremName"], x.get("module")))
+                        out.append(x)
+                logs.append(lg)
+            return out, "\n".join(logs)
         sys.exit(f"error: audit file failed to compile:\n{log}")
     got = {r["theoremName"] for r in reports}
     for t in theorems:
@@ -502,7 +802,7 @@ def _run_probes(project: Path, imports: list[str], core: str, timeout: int,
     workdir.mkdir(exist_ok=True)
     f = workdir / "Probe.lean"
     f.write_text(src, encoding="utf-8")
-    proc = run([lake(), "env", "lean", str(f.relative_to(project))], project, timeout, env)
+    proc = run(lean_argv(project, [str(f.relative_to(project))], env), project, timeout, env)
     return parse_probe_output(proc.stdout)
 
 
@@ -583,7 +883,49 @@ def propose_probes(cmd: str, statement: str, claim: str) -> list[dict]:
     return [p for p in ps if isinstance(p, dict) and isinstance(p.get("values"), dict)][:5]
 
 
-def kernel_replay(project: Path, modules: list[str], timeout: int, cache: bool = False) -> dict[str, str]:
+def total_ram() -> int | None:
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (ValueError, OSError, AttributeError):
+        pass
+    if os.name == "nt":
+        import ctypes
+
+        class Status(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + \
+                       [(f, ctypes.c_ulonglong) for f in ("total", "avail", "pf", "apf", "virt", "avirt", "ext")]
+        s = Status()
+        s.length = ctypes.sizeof(s)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)):
+            return s.total
+    return None
+
+
+def replay_plan(project: Path, jobs: int | None) -> tuple[int, bool]:
+    """(workers, overlap): how many leancheckers to run at once, and whether they can run
+    beside the statement audit. A leanchecker loads its module's imports, so its memory grows
+    with the imported .olean bytes: on PFR (2 GB of Mathlib .olean) one took 12.5 GB, and so
+    did the audit. Too many at once on a small machine swap until nothing finishes."""
+    cpus = max(1, min(8, (os.cpu_count() or 2) // 2))
+    size = 0
+    # sandboxed, the verified dependencies live in the shadow project, not in this one
+    packages = SANDBOX.packages if SANDBOX and SANDBOX.packages else project / ".lake" / "packages"
+    for d in (packages, project / ".lake" / "build"):
+        if d.is_dir():
+            size += sum(f.stat().st_size for f in d.rglob("*.olean"))
+    need = max(1 << 30, 6 * size)          # rough peak of one leanchecker, and of the audit
+    ram = total_ram()
+    if jobs:
+        return jobs, ram is None or ram >= need * (jobs + 1)
+    if ram is None:
+        return cpus, True
+    if ram >= 2 * need:                    # room for the audit plus at least one replay
+        return max(1, min(cpus, (ram - need) // need)), True
+    return max(1, min(cpus, ram // need)), False
+
+
+def kernel_replay(project: Path, modules: list[str], timeout: int, cache: bool = False,
+                  workers: int = 1) -> dict[str, str]:
     """Re-check every project module's declarations with the kernel (leanchecker).
 
     With `cache`, a module is not replayed again when its compiled `.olean` and the `.olean`
@@ -632,7 +974,11 @@ def kernel_replay(project: Path, modules: list[str], timeout: int, cache: bool =
         if k and k.exists():
             return m, "ok"
         try:
-            p = run([lake(), "env", "leanchecker", m], project, timeout)
+            if SANDBOX:      # the sanitized modules hold the same declarations, and no code
+                p = run(SANDBOX.wrap([str(SANDBOX.prefix / "bin" / "leanchecker"), m], None,
+                                     [str(SANDBOX.sanitized), *SANDBOX.dep_libs()]), project, timeout)
+            else:
+                p = run([lake(), "env", "leanchecker", m], project, timeout)
         except subprocess.TimeoutExpired:
             return m, "timeout"
         if p.returncode == 0:
@@ -640,8 +986,14 @@ def kernel_replay(project: Path, modules: list[str], timeout: int, cache: bool =
                 cdir.mkdir(parents=True, exist_ok=True)
                 k.write_text("ok", encoding="utf-8")
             return m, "ok"
-        return m, "FAILED: " + (p.stdout + p.stderr).strip()[-600:]
-    with ThreadPoolExecutor(max_workers=max(1, min(8, (os.cpu_count() or 2) // 2))) as ex:
+        if p.returncode < 0:      # killed (often the out-of-memory killer): not evidence about the proof
+            return m, f"killed (signal {-p.returncode})"
+        if p.returncode > 128 and not (p.stdout + p.stderr).strip():
+            # `lake env` reports a child's signal as 128 + n (139: a crash, such as a stack
+            # overflow in the checker on a module that imports everything)
+            return m, f"killed (signal {p.returncode - 128})"
+        return m, "FAILED: " + ((p.stdout + p.stderr).strip()[-600:] or f"exit code {p.returncode}")
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
         return dict(ex.map(one, modules))
 
 
@@ -707,7 +1059,7 @@ def judge(r: dict, replay: dict[str, str], hits: list[SourceHit], project: Path 
             if tok in raw and tok not in ("(", ")", ","):
                 msg = (f"statement uses project notation `{tok}` (defined at {h.file}:{h.line}); "
                        "read the explicit form below, not the source")
-                if r.get("trivialBy"):
+                if r.get("trivialBy") and not r.get("trivialOpaque"):
                     vac.append(msg + f", which expands to something `{r['trivialBy']}` proves instantly")
                 else:
                     review.append(msg)
@@ -763,6 +1115,9 @@ def judge(r: dict, replay: dict[str, str], hits: list[SourceHit], project: Path 
     status = replay.get(r.get("module", ""), "")
     if status.startswith("FAILED"):
         fail.append(f"kernel replay of `{r['module']}` failed")
+    elif status == "timeout" or status.startswith("killed"):
+        review.append(f"kernel replay of `{r['module']}` did not finish ({status}), so the proof was not "
+                      "re-checked")
     if r.get("vacuousBy"):
         if r.get("vacuityKind") == "emptyDomain":
             vac.append(f"a variable's type is empty (`{r['vacuousBy']}` proves False from the variables alone); "
@@ -894,6 +1249,18 @@ def render(project: Path, reports: list[dict], verdicts: list[Verdict], hits: li
         out.append(f"| `{r['theoremName']}` | {ICON[v.level]} {v.level} | {reason} |")
     out += ["", "## Kernel replay (`leanchecker`)", ""]
     out += [f"- `{m}`: {s}" for m, s in replay.items()] or ["- skipped"]
+    if SANDBOX:
+        out += ["", "## Sandbox", "",
+                "Project code ran only inside bubblewrap (no network, no home directory, system read-only): "
+                "the build and random testing. The statement checks, kernel replay and probes imported "
+                "sanitized copies of the project's modules, with every declaration and none of its code.", ""]
+        if SANDBOX.deps:
+            out += ["Dependencies, each verified to be a commit on a branch or tag of its repository:", ""]
+            out += [f"- `{n}`: {u} at `{r[:12]}`" for n, u, r in SANDBOX.deps]
+            out.append("")
+        if SANDBOX.dropped:
+            out += ["Project extension entries not loaded into the auditor (code, syntax and the like):", ""]
+            out += [f"- `{k}`: {n}" for k, n in sorted(SANDBOX.dropped.items(), key=lambda kv: -kv[1])]
     out += ["", "## Source scan", ""]
     if hits:
         out += ["| Severity | Rule | Location | Code | Why it matters |", "|---|---|---|---|---|"]
@@ -1083,6 +1450,8 @@ def main() -> None:
                          "evaluates the formal statement there")
     ap.add_argument("--no-build", action="store_true", help="skip `lake build`")
     ap.add_argument("--no-replay", action="store_true", help="skip kernel replay")
+    ap.add_argument("--replay-jobs", type=int,
+                    help="kernel replays run at once (default: from memory and CPU count)")
     ap.add_argument("--tactic-heartbeats", type=int,
                     help="heartbeat budget (thousands) per automation attempt (default 20000)")
     ap.add_argument("--statements-only", action="store_true",
@@ -1094,6 +1463,11 @@ def main() -> None:
                     help="re-check every theorem (by default, a theorem whose statement and "
                          "definitions are unchanged reuses the stored result)")
     ap.add_argument("--llm-jobs", type=int, default=4, help="model calls run in parallel (default 4)")
+    ap.add_argument("--sandbox", action="store_true",
+                    help="for projects you don't trust (Linux, bubblewrap): run project code only in a "
+                         "sandbox, use verified official dependencies, and audit sanitized modules")
+    ap.add_argument("--trust-dep", action="append", default=[], metavar="URL",
+                    help="with --sandbox: also accept this dependency repository")
     a = ap.parse_args()
 
     t0 = time.monotonic()
@@ -1110,11 +1484,22 @@ def main() -> None:
     if set(roots) & set(trusted):
         sys.exit(f"error: project root(s) {set(roots) & set(trusted)} are in the trusted list")
 
+    global SANDBOX
+    if a.sandbox:
+        phase("sandbox: checking the toolchain and dependencies ...")
+        SANDBOX = setup_sandbox(project, a.trust_dep, a.timeout)
     if not a.no_build:
-        phase("building project ...")
-        b = run([lake(), "build"], project, a.timeout)
+        phase("building project ..." + (" (in the sandbox)" if SANDBOX else ""))
+        # build the modules that are audited: a library outside `defaultTargets` is not built by
+        # a plain `lake build` (Carleson's `Challenge`)
+        build = ["build", *(a.imports or roots)]
+        cmd = SANDBOX.wrap([str(SANDBOX.prefix / "bin" / "lake"), *build]) if SANDBOX else [lake(), *build]
+        b = run(cmd, project, a.timeout)
         if b.returncode != 0:
             sys.exit("error: lake build failed:\n" + (b.stdout + b.stderr)[-3000:])
+    if SANDBOX:
+        phase("sandbox: sanitizing the project's modules ...")
+        SANDBOX.sanitize(a.timeout)
 
     phase("scanning sources ...")
     hits = source_scan(project)
@@ -1124,9 +1509,10 @@ def main() -> None:
     bg = ThreadPoolExecutor(max_workers=1)
     pool = ThreadPoolExecutor(max_workers=max(1, a.llm_jobs)) if a.llm_cmd else None
     replay_job = None
-    if not a.no_replay:
-        phase("kernel replay (in the background) ...")
-        replay_job = bg.submit(kernel_replay, project, project_modules(project, roots), a.timeout, cache)
+    workers, overlap = replay_plan(project, a.replay_jobs)
+    if not a.no_replay and overlap:
+        phase(f"kernel replay (in the background, {workers} at a time) ...")
+        replay_job = bg.submit(kernel_replay, project, project_modules(project, roots), a.timeout, cache, workers)
 
     def claim_for(r: dict) -> str:
         return a.claim or f"(theorem name `{r['theoremName'].split('.')[-1]}`) {r.get('doc') or ''}"
@@ -1154,6 +1540,10 @@ def main() -> None:
     if replay_job:
         replay = replay_job.result()
         phase("kernel replay done")
+    elif not a.no_replay:
+        phase(f"kernel replay ({workers} at a time; after the audit, since memory is too small "
+              "to run both) ...")
+        replay = kernel_replay(project, project_modules(project, roots), a.timeout, cache, workers)
     else:
         replay = {}
     bg.shutdown()
@@ -1199,9 +1589,13 @@ def main() -> None:
     if a.json:
         a.json.write_text(json.dumps({"reports": reports, "verdicts": [v.__dict__ for v in verdicts],
                                       "source": [h.__dict__ for h in hits], "replay": replay,
-                                      "lean_log": log}, indent=2, ensure_ascii=False), encoding="utf-8")
+                                      "lean_log": log,
+                                      "sandbox": {"deps": SANDBOX.deps, "dropped": SANDBOX.dropped}
+                                      if SANDBOX else None}, indent=2, ensure_ascii=False), encoding="utf-8")
     for r, v in zip(reports, verdicts):
         print(f"{v.level:8} {r['theoremName']}")
+    if SANDBOX and SANDBOX.sanitized:
+        shutil.rmtree(SANDBOX.sanitized, ignore_errors=True)
     phase(f"done. report: {out}")
     worst = min((["FAIL", "MISLEADING", "REVIEW", "PASS"].index(v.level) for v in verdicts), default=3)
     sys.exit({0: 2, 1: 2, 2: 1, 3: 0}[worst])

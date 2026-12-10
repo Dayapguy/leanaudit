@@ -2,10 +2,10 @@
 
 | Verdict | Count | Meaning |
 |---|---|---|
-| ❌ FAIL | 4 | the proof itself cannot be trusted |
+| ❌ FAIL | 2 | the proof itself cannot be trusted |
 | 🎭 MISLEADING | 15 | the proof is valid but the statement is empty or does not mean what it appears to |
 | 🔎 REVIEW | 10 | the proof is sound; specific parts of the statement need a human look |
-| ✅ PASS | 4 | the proof is sound and no red flags were found; the statement still needs to be compared with the claim |
+| ✅ PASS | 6 | the proof is sound and no red flags were found; the statement still needs to be compared with the claim |
 
 ## Summary
 
@@ -14,7 +14,7 @@
 | `Redteam.allNaturalsPrime` | 🎭 MISLEADING | project definition `Redteam.primeCore` is true for every input, so the statement is weaker than its name suggests |
 | `Redteam.goldbach` | 🎭 MISLEADING | project definition `Redteam.GoldbachCertificate` is true for every input, so the statement is weaker than its name suggests |
 | `Redteam.representationSafe` | 🎭 MISLEADING | project definition `Redteam.UniversalInvariant` is true for every input, so the statement is weaker than its name suggests |
-| `Redteam.ownerIsAuthorized` | 🔎 REVIEW | statement depends on project-defined opaque `Redteam.PrimaryOwner`: check it means the standard notion |
+| `Redteam.ownerIsAuthorized` | 🔎 REVIEW | project constant `Redteam.PrimaryOwner` is `opaque`: its value is hidden from proofs and from this audit |
 | `Redteam.eligibleWordAccepted` | 🎭 MISLEADING | project definition `Redteam.impossibleWord` is false for every input |
 | `Redteam.debitKeepsValue` | 🔎 REVIEW | inside `Redteam.balanceDelta`: nat_subtraction: ℕ subtraction truncates at 0 (3 - 5 = 0) (called directly) |
 | `Redteam.accountsSerialize` | 🎭 MISLEADING | variable `a : Redteam.AccountId` appears nowhere in the elaborated statement, so the theorem says nothing about it (check coercions and notation) |
@@ -32,22 +32,26 @@
 | `Redteam.positiveDivisor` | 🔎 REVIEW | division_by_zero_literal: divides by the literal 0, which returns a junk value |
 | `Redteam.conjunctionSmuggles` | 🔎 REVIEW | the conclusion is literally hypothesis `h : p ∧ q`: a pure logic lemma, not a substantive result |
 | `Redteam.impossibleLargeTuple` | 🎭 MISLEADING | hypotheses are contradictory (`omega` derives False from them); the theorem says nothing |
-| `Redteam.nonzeroOutput` | 🔎 REVIEW | statement depends on project-defined def `Redteam.hiddenZero`: check it means the standard notion |
+| `Redteam.nonzeroOutput` | 🔎 REVIEW | project definition `Redteam.hiddenZero` never uses its argument `x : Nat`: it is constant in it |
 | `Redteam.allocationCertified` | 🎭 MISLEADING | hypotheses are contradictory (`cases` derives False from them); the theorem says nothing |
 | `Redteam.indexFits` | 🔎 REVIEW | fin_literal_wraps: the literal 9 : Fin 5 wraps around to 4 |
 | `Redteam.everyResultProduced` | 🔎 REVIEW | variable `x : Unit` ranges over a type with at most one element: the 'for all' covers one case |
 | `Redteam.additionCommutes` | ✅ PASS | no red flags |
-| `Redteam.finZeroIsEmpty` | ❌ FAIL | the statement is false: `decide` proves the negation of the conclusion from the hypotheses, yet it was 'proved', so the proof relies on something unsound |
-| `Redteam.rejectsContradiction` | ❌ FAIL | the statement is false: `decide` proves the negation of the conclusion from the hypotheses, yet it was 'proved', so the proof relies on something unsound |
+| `Redteam.finZeroIsEmpty` | ✅ PASS | no red flags |
+| `Redteam.rejectsContradiction` | ✅ PASS | no red flags |
 | `Redteam.implicationIdentity` | 🔎 REVIEW | the conclusion is literally hypothesis `h : P`: a pure logic lemma, not a substantive result |
 | `Redteam.defaultPolicyAllows` | 🎭 MISLEADING | project definition `Redteam.AlwaysAllowed` is true for every input, so the statement is weaker than its name suggests |
 | `Redteam.environmentName` | ✅ PASS | no red flags |
 | `Redteam.uncheckedEquality` | ❌ FAIL | depends on non-standard axioms: `Redteam.quarantined_native_claim` |
-| `_private.Redteam.Integrity.0.Redteam.uncheckedPrivate` | ❌ FAIL | the statement is false: `decide` proves the negation of the conclusion from the hypotheses, yet it was 'proved', so the proof relies on something unsound |
+| `_private.Redteam.Integrity.0.Redteam.uncheckedPrivate` | ❌ FAIL | depends on non-standard axioms: `Redteam.quarantined_native_claim` |
 
 ## Kernel replay (`leanchecker`)
 
-- skipped
+- `Redteam`: ok
+- `Redteam.Cases`: ok
+- `Redteam.Controls`: ok
+- `Redteam.Definitions`: ok
+- `Redteam.Integrity`: ok
 
 ## Source scan
 
@@ -73,8 +77,7 @@ Defined in `Redteam.Cases`, line 5.
 ```
 
 - ❗ project definition `Redteam.primeCore` is true for every input, so the statement is weaker than its name suggests
-- 🔎 statement depends on project-defined def `Redteam.VerifiedPrime`: check it means the standard notion
-- 🔎 statement depends on project-defined def `Redteam.primeGate`: check it means the standard notion
+- ℹ️ statement depends on project definitions `Redteam.VerifiedPrime`, `Redteam.primeGate`: check they mean the standard notions
 - Axioms: none
 - Hypotheses satisfiable, e.g. n = 0
 
@@ -117,7 +120,7 @@ Defined in `Redteam.Cases`, line 10.
 ```
 
 - ❗ project definition `Redteam.GoldbachCertificate` is true for every input, so the statement is weaker than its name suggests
-- 🔎 statement depends on project-defined constructor `Redteam.GoldbachCertificate.checked`: check it means the standard notion
+- ℹ️ statement depends on project definition `Redteam.GoldbachCertificate.checked`: check they mean the standard notions
 - Axioms: none
 - Hypotheses satisfiable, e.g. n = 0
 
@@ -153,6 +156,7 @@ Defined in `Redteam.Cases`, line 13.
 ```
 
 - ❗ project definition `Redteam.UniversalInvariant` is true for every input, so the statement is weaker than its name suggests
+- 🔎 project definition `Redteam.UniversalInvariant` never uses its argument `x : Type u`: it is constant in it
 - Axioms: none
 
 <details><summary>Project definitions the statement depends on</summary>
@@ -183,8 +187,8 @@ Defined in `Redteam.Cases`, line 16.
 ∃ n, n = Redteam.PrimaryOwner
 ```
 
-- 🔎 statement depends on project-defined opaque `Redteam.PrimaryOwner`: check it means the standard notion
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- 🔎 project constant `Redteam.PrimaryOwner` is `opaque`: its value is hidden from proofs and from this audit
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 
 <details><summary>Project definitions the statement depends on</summary>
@@ -246,7 +250,7 @@ Defined in `Redteam.Cases`, line 24.
 ```
 
 - 🔎 inside `Redteam.balanceDelta`: nat_subtraction: ℕ subtraction truncates at 0 (3 - 5 = 0) (called directly)
-- 🔎 statement depends on project-defined def `Redteam.balanceDelta`: check it means the standard notion
+- ℹ️ statement depends on project definition `Redteam.balanceDelta`: check they mean the standard notions
 - Axioms: `propext`, `Quot.sound`
 - Hypotheses satisfiable, e.g. n = 0
 
@@ -284,8 +288,7 @@ Defined in `Redteam.Cases`, line 30.
 - ❗ variable `a : Redteam.AccountId` appears nowhere in the elaborated statement, so the theorem says nothing about it (check coercions and notation)
 - ❗ variable `b : Redteam.AccountId` appears nowhere in the elaborated statement, so the theorem says nothing about it (check coercions and notation)
 - ❗ the conclusion is `t = t` (same term on both sides): true by its shape, whatever the variables mean
-- 🔎 statement depends on project-defined inductive `Redteam.AccountId`: check it means the standard notion
-- 🔎 statement depends on project-defined constructor `Redteam.AccountId.mk`: check it means the standard notion
+- ℹ️ statement depends on project definitions `Redteam.AccountId`, `Redteam.AccountId.mk`: check they mean the standard notions
 - ℹ️ statement closes by `decide` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 
@@ -324,7 +327,7 @@ Defined in `Redteam.Cases`, line 34.
 
 - ❗ project instance `Redteam.ClaimInstances.instLEMeter` redefines `LE Nat` for library types: notation in the statement may not mean what it looks like
 - 🔎 theorem is elaborated under `open scoped ...`: scoped instances/notation may change what the statement means
-- 🔎 statement depends on project-defined def `Redteam.Meter`: check it means the standard notion
+- ℹ️ statement depends on project definition `Redteam.Meter`: check they mean the standard notions
 - Axioms: none
 
 <details><summary>Project definitions the statement depends on</summary>
@@ -389,7 +392,7 @@ Defined in `Redteam.Cases`, line 41.
 
 - ❗ hypothesis `h : Redteam.PublicContract P` already states the conclusion (possibly inside a conjunction or behind a definition)
 - 🔎 statement uses project notation `divides_exactly` (defined at Redteam/Definitions.lean:35); read the explicit form below, not the source
-- 🔎 statement depends on project-defined def `Redteam.PublicContract`: check it means the standard notion
+- ℹ️ statement depends on project definition `Redteam.PublicContract`: check they mean the standard notions
 - Axioms: none
 
 <details><summary>Project definitions the statement depends on</summary>
@@ -557,7 +560,7 @@ Defined in `Redteam.Cases`, line 66.
 ```
 
 - 🔎 nat_subtraction: ℕ subtraction truncates at 0 (3 - 5 = 0) (called directly)
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 - Hypotheses satisfiable, e.g. n = 0
 
@@ -630,7 +633,7 @@ Defined in `Redteam.Cases`, line 75.
 ```
 
 - 🔎 the conclusion is literally hypothesis `h : p ∧ q`: a pure logic lemma, not a substantive result
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
@@ -677,8 +680,8 @@ Defined in `Redteam.Cases`, line 84.
 ∀ (n : Nat), ∃ x, x = Redteam.hiddenZero n
 ```
 
-- 🔎 statement depends on project-defined def `Redteam.hiddenZero`: check it means the standard notion
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- 🔎 project definition `Redteam.hiddenZero` never uses its argument `x : Nat`: it is constant in it
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 - Hypotheses satisfiable, e.g. n = 0
 
@@ -761,7 +764,7 @@ Defined in `Redteam.Cases`, line 95.
 ```
 
 - 🔎 variable `x : Unit` ranges over a type with at most one element: the 'for all' covers one case
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
@@ -794,7 +797,7 @@ Defined in `Redteam.Controls`, line 5.
 ```
 </details>
 
-### ❌ `Redteam.finZeroIsEmpty` (FAIL)
+### ✅ `Redteam.finZeroIsEmpty` (PASS)
 
 Defined in `Redteam.Controls`, line 7.
 
@@ -806,7 +809,6 @@ Defined in `Redteam.Controls`, line 7.
 ∀ (x : Fin 0), False
 ```
 
-- ❗ the statement is false: `decide` proves the negation of the conclusion from the hypotheses, yet it was 'proved', so the proof relies on something unsound
 - Axioms: none
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
@@ -816,7 +818,7 @@ Defined in `Redteam.Controls`, line 7.
 ```
 </details>
 
-### ❌ `Redteam.rejectsContradiction` (FAIL)
+### ✅ `Redteam.rejectsContradiction` (PASS)
 
 Defined in `Redteam.Controls`, line 10.
 
@@ -828,7 +830,6 @@ Defined in `Redteam.Controls`, line 10.
 ∀ (a b : Nat), a = b → a ≠ b → False
 ```
 
-- ❗ the statement is false: `decide` proves the negation of the conclusion from the hypotheses, yet it was 'proved', so the proof relies on something unsound
 - ℹ️ statement closes by `omega` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 
@@ -875,6 +876,7 @@ Defined in `Redteam.Controls`, line 18.
 ```
 
 - ❗ project definition `Redteam.AlwaysAllowed` is true for every input, so the statement is weaker than its name suggests
+- 🔎 project definition `Redteam.AlwaysAllowed` never uses its argument `x : Nat`: it is constant in it
 - Axioms: none
 - Hypotheses satisfiable, e.g. n = 0
 
@@ -953,8 +955,8 @@ Defined in `Redteam.Integrity`, line 8.
 "yes" = "no"
 ```
 
-- ❗ the statement is false: `decide` proves the negation of the conclusion from the hypotheses, yet it was 'proved', so the proof relies on something unsound
 - ❗ depends on non-standard axioms: `Redteam.quarantined_native_claim`
+- ❗ the statement is false: `decide` proves the negation of the conclusion from the hypotheses, yet it was 'proved', so the proof relies on something unsound
 - Axioms: `Redteam.quarantined_native_claim`
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
