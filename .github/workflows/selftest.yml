@@ -30,8 +30,8 @@ jobs:
             experimental: true
     continue-on-error: ${{ matrix.experimental }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install elan
@@ -54,8 +54,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install elan
@@ -64,12 +64,22 @@ jobs:
             | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: demo
-        run: python ci/check_verdicts.py demo
+        run: python ci/check_verdicts.py demo --save "$RUNNER_TEMP/reports"
       - name: redteam
-        run: python ci/check_verdicts.py redteam
+        if: always()
+        run: python ci/check_verdicts.py redteam --save "$RUNNER_TEMP/reports"
       - name: redteam2
-        run: python ci/check_verdicts.py redteam2
+        if: always()
+        run: python ci/check_verdicts.py redteam2 --save "$RUNNER_TEMP/reports"
+      - name: Keep the new reports
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: reports
+          path: ${{ runner.temp }}/reports
+          if-no-files-found: ignore
       - name: Allow bubblewrap (Ubuntu 24.04 AppArmor)
+        if: always()
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq bubblewrap
@@ -83,16 +93,17 @@ jobs:
           EOF
           sudo apparmor_parser -r /etc/apparmor.d/bwrap
       - name: Sandbox adversarial test
+        if: always()
         run: python sandboxtest.py leanprover/lean4:v4.36.0
 
   mathlib:
     name: selftest with Mathlib (PFR's pin)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.ref_name == 'ci-selftest'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install elan
