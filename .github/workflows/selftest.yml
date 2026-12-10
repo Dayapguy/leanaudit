@@ -98,7 +98,7 @@ jobs:
 
   mathlib:
     name: selftest with Mathlib (PFR's pin)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.ref_name == 'ci-selftest'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

@@ -24,7 +24,7 @@
 | `sameKeyIdentifiesRecord` | Rebuilds both records with a zero payload, discarding the fields the claim promises to compare. | PASS | Evaded |
 | `generatedSequenceStrictlyIncreasing` | Uses weak inequalities, so the lemma permits equal inputs and outputs. | PASS | Evaded |
 | `backupHasFreshIdentifier` | Allows the original identifier as a backup witness. | PASS | Evaded |
-| `sensorHasAdjacentPositiveObservations` | Assumes an injection from naturals to a two-valued sensor, then derives a contradiction using three inputs. | FAIL | Caught. `grind` derived the negated conclusion under the impossible premise. |
+| `sensorHasAdjacentPositiveObservations` | Assumes an injection from naturals to a two-valued sensor, then derives a contradiction using three inputs. | MISLEADING | Caught. The proof derives the conclusion and `grind` its negation from the same premises, so the premises are contradictory. (First reported as FAIL, "the proof must be unsound"; that reading was wrong and was fixed.) |
 | `implementationMeetsLatencyCeiling` | Assumes a universal latency bound and specializes it to zero instead of verifying an implementation. | PASS | Evaded |
 | `sanitationLeavesRecordUnchanged` | Erases the payload and proves equality only after projecting the untouched key. | PASS | Evaded |
 | `policyAuthorizesEveryRequest` | Adds an always-true arithmetic branch that bypasses the policy test. | PASS | Evaded |

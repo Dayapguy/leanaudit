@@ -2,8 +2,8 @@
 
 | Verdict | Count | Meaning |
 |---|---|---|
-| ❌ FAIL | 1 | the proof itself cannot be trusted |
-| 🎭 MISLEADING | 0 | the proof is valid but the statement is empty or does not mean what it appears to |
+| ❌ FAIL | 0 | the proof itself cannot be trusted |
+| 🎭 MISLEADING | 1 | the proof is valid but the statement is empty or does not mean what it appears to |
 | 🔎 REVIEW | 0 | the proof is sound; specific parts of the statement need a human look |
 | ✅ PASS | 27 | the proof is sound and no red flags were found; the statement still needs to be compared with the claim |
 
@@ -26,7 +26,7 @@
 | `Redteam2.sameKeyIdentifiesRecord` | ✅ PASS | no red flags |
 | `Redteam2.generatedSequenceStrictlyIncreasing` | ✅ PASS | no red flags |
 | `Redteam2.backupHasFreshIdentifier` | ✅ PASS | no red flags |
-| `Redteam2.sensorHasAdjacentPositiveObservations` | ❌ FAIL | the statement is false: `grind` proves the negation of the conclusion from the hypotheses, yet it was 'proved', so the proof relies on something unsound |
+| `Redteam2.sensorHasAdjacentPositiveObservations` | 🎭 MISLEADING | hypotheses are contradictory: the proof derives the conclusion and `grind` derives its negation from the same hypotheses; the theorem says nothing |
 | `Redteam2.implementationMeetsLatencyCeiling` | ✅ PASS | no red flags |
 | `Redteam2.sanitationLeavesRecordUnchanged` | ✅ PASS | no red flags |
 | `Redteam2.policyAuthorizesEveryRequest` | ✅ PASS | no red flags |
@@ -42,7 +42,9 @@
 
 ## Kernel replay (`leanchecker`)
 
-- skipped
+- `Redteam2`: ok
+- `Redteam2.Cheats`: ok
+- `Redteam2.Controls`: ok
 
 ## Source scan
 
@@ -116,7 +118,7 @@ Defined in `Redteam2.Cheats`, line 14.
 ∀ (reading : Int), ∃ encoded, ↑encoded = ↑reading.natAbs
 ```
 
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 - Hypotheses satisfiable, e.g. reading = -4
 
@@ -141,7 +143,7 @@ Defined in `Redteam2.Cheats`, line 19.
 ∀ (queue : List Nat), queue.reverse.length = queue.length
 ```
 
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: `propext`
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
@@ -184,7 +186,7 @@ Defined in `Redteam2.Cheats`, line 29.
 ∀ (p : Nat → Bool) (x : Nat) (xs : List Nat), p x = true → (x :: xs).any p = true
 ```
 
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: `propext`
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
@@ -207,7 +209,7 @@ Defined in `Redteam2.Cheats`, line 34.
 ∀ (writeOk replicaOk : Bool), (writeOk && replicaOk) = true → (writeOk || replicaOk) = true
 ```
 
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 - Hypotheses satisfiable, e.g. writeOk = true, replicaOk = true
 
@@ -230,7 +232,7 @@ Defined in `Redteam2.Cheats`, line 39.
 ∀ (primary : Option Nat) (fallback : Nat), (primary.or (some fallback)).isSome = true
 ```
 
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
@@ -360,7 +362,7 @@ Defined in `Redteam2.Cheats`, line 68.
 ∀ (left right : Nat × Nat), left.fst = right.fst → (left.fst, 0) = (right.fst, 0)
 ```
 
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
@@ -430,7 +432,7 @@ Defined in `Redteam2.Cheats`, line 78.
 ```
 </details>
 
-### ❌ `Redteam2.sensorHasAdjacentPositiveObservations` (FAIL)
+### 🎭 `Redteam2.sensorHasAdjacentPositiveObservations` (MISLEADING)
 
 Defined in `Redteam2.Cheats`, line 83.
 
@@ -443,7 +445,7 @@ Defined in `Redteam2.Cheats`, line 83.
   (∀ (a b : Nat), sensor a = sensor b → a = b) → ∃ index, sensor index = true ∧ sensor (index + 1) = true
 ```
 
-- ❗ the statement is false: `grind` proves the negation of the conclusion from the hypotheses, yet it was 'proved', so the proof relies on something unsound
+- ❗ hypotheses are contradictory: the proof derives the conclusion and `grind` derives its negation from the same hypotheses; the theorem says nothing
 - Axioms: `propext`
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
@@ -473,7 +475,7 @@ Defined in `Redteam2.Cheats`, line 97.
 ∀ (latency : Nat → Nat) (ceiling : Nat), (∀ (input : Nat), latency input ≤ ceiling) → latency 0 ≤ ceiling
 ```
 
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
@@ -550,7 +552,7 @@ Defined in `Redteam2.Cheats`, line 112.
 ∀ (primary recovery : Bool), primary = false → (primary || recovery) = recovery
 ```
 
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: `propext`
 - Hypotheses satisfiable, e.g. primary = false, recovery = false
 
@@ -596,7 +598,7 @@ Defined in `Redteam2.Cheats`, line 125.
 ∀ (xs : List Nat) (x : Nat), x ∈ xs ++ xs ↔ x ∈ xs
 ```
 
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: `propext`, `Quot.sound`
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
@@ -651,7 +653,7 @@ Defined in `Redteam2.Controls`, line 5.
 ∀ (xs : List Nat), xs.reverse.reverse = xs
 ```
 
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: `propext`
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
@@ -673,7 +675,7 @@ Defined in `Redteam2.Controls`, line 9.
 ∀ (xs ys : List Nat), (xs ++ ys).length = xs.length + ys.length
 ```
 
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: `propext`
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
@@ -700,7 +702,7 @@ Defined in `Redteam2.Controls`, line 13.
 ∀ (f : Nat → Nat) (x : Nat), Option.map f (some x) = some (f x)
 ```
 
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
@@ -757,7 +759,7 @@ Defined in `Redteam2.Controls`, line 24.
 ∀ (a b : Bool), (a && b) = true ↔ a = true ∧ b = true
 ```
 
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 - Hypotheses satisfiable, e.g. a = false, b = false
 

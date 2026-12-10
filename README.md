@@ -33,6 +33,14 @@ Auditing a project runs its code. For a project you don't trust, add
 then runs only in a sandbox without network or access to your files, and the
 auditor checks copies of its modules that contain no code.
 
+GitHub Actions (`.github/workflows/selftest.yml`) runs the self-test on every
+push on Lean 4.33.1, 4.36.0, 4.37.0-rc1 and the newest stable release, checks
+that `demo`, `redteam` and `redteam2` still get the verdicts in their committed
+reports (`ci/check_verdicts.py`), and runs `sandboxtest.py` with bubblewrap;
+weekly, it also runs the self-test with Mathlib (PFR's pin). Its first run
+found a stale committed report: `redteam2` still said FAIL for a theorem
+now, correctly, MISLEADING.
+
 `python selftest.py PROJECT [Mathlib]` runs the auditor on planted cases in
 that project's own toolchain (39 checks): one positive case per check, plus
 honest controls. It exits 1 if any check stopped firing or a control got
