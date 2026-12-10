@@ -1,0 +1,119 @@
+name: selftest
+
+# Every push: the self-test on several Lean versions (core only), the committed reports of
+# demo / redteam / redteam2 as expected verdicts, and the sandbox's adversarial test.
+# Weekly and on demand: the self-test with Mathlib as well (about 15 minutes).
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: selftest, Lean ${{ matrix.lean }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        lean: ["v4.33.1", "v4.36.0", "v4.37.0-rc1"]
+        experimental: [false]
+        include:
+          # the newest stable release: an early warning, allowed to fail
+          - lean: stable
+            experimental: true
+    continue-on-error: ${{ matrix.experimental }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Core-only project
+        run: |
+          mkdir -p "$RUNNER_TEMP/core"
+          cd "$RUNNER_TEMP/core"
+          echo "leanprover/lean4:${{ matrix.lean }}" > lean-toolchain
+          printf 'name = "core"\n' > lakefile.toml
+          lean --version
+      - name: Self-test
+        run: python selftest.py "$RUNNER_TEMP/core"
+
+  reports:
+    name: expected verdicts and sandbox
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: demo
+        run: python ci/check_verdicts.py demo
+      - name: redteam
+        run: python ci/check_verdicts.py redteam
+      - name: redteam2
+        run: python ci/check_verdicts.py redteam2
+      - name: Allow bubblewrap (Ubuntu 24.04 AppArmor)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq bubblewrap
+          sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+      - name: Sandbox adversarial test
+        run: python sandboxtest.py leanprover/lean4:v4.36.0
+
+  mathlib:
+    name: selftest with Mathlib (PFR's pin)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Mathlib project
+        run: |
+          mkdir -p "$RUNNER_TEMP/ml"
+          cd "$RUNNER_TEMP/ml"
+          echo "leanprover/lean4:v4.37.0-rc1" > lean-toolchain
+          cat > lakefile.toml <<'EOF'
+          name = "ml"
+
+          [[require]]
+          name = "mathlib"
+          git = "https://github.com/leanprover-community/mathlib4.git"
+          rev = "b5247b08f113aa4b0a7e8d7eff83846c3a7c672b"
+          EOF
+          lake update
+          lake exe cache get
+      - name: Self-test
+        run: python selftest.py "$RUNNER_TEMP/ml" Mathlib

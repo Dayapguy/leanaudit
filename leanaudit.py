@@ -1017,6 +1017,34 @@ class Verdict:
     reasons: list[str] = field(default_factory=list)
     review: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    # review items about a project definition or instance, not about this statement: the same
+    # item recurs on every theorem that uses the definition
+    shared: list[str] = field(default_factory=list)
+    # shared items read once for the whole project instead (see `group_shared`)
+    project: list[str] = field(default_factory=list)
+
+
+def group_shared(verdicts: list[Verdict]) -> list[tuple[str, int]]:
+    """Move review items about project definitions that recur on several theorems out of
+    the theorems and into one project-wide list. On Carleson two such items (an instance the
+    library lacks, a type synonym that ignores its argument) were the only reason for 341 of
+    1,547 REVIEW verdicts: one human check covers them all. A theorem whose review becomes
+    empty is PASS, with a note; the run's exit code still asks for review."""
+    counts: dict[str, int] = {}
+    for v in verdicts:
+        for x in dict.fromkeys(v.shared):
+            counts[x] = counts.get(x, 0) + 1
+    wide = {x for x, n in counts.items() if n >= 2}
+    for v in verdicts:
+        v.project = [x for x in v.shared if x in wide]
+        if not v.project:
+            continue
+        v.review = [x for x in v.review if x not in wide]
+        if v.level == "REVIEW" and not v.review:
+            v.level = "PASS"
+        v.notes.append(f"{len(v.project)} project-wide review item{'s' if len(v.project) > 1 else ''} "
+                       "apply (listed once at the top of the report)")
+    return sorted(((x, n) for x, n in counts.items() if x in wide), key=lambda t: (-t[1], t[0]))
 
 
 def hits_in(r: dict, hits: list[SourceHit]) -> list[SourceHit]:
@@ -1046,7 +1074,7 @@ def judge(r: dict, replay: dict[str, str], hits: list[SourceHit], project: Path 
           statements_only: bool = False) -> Verdict:
     """statements_only: judge the statement alone, for benchmark statements whose
     proof is `sorry` on purpose (proof-integrity findings are dropped)."""
-    fail, vac, review, notes = [], [], [], []
+    fail, vac, review, notes, shared = [], [], [], [], []
     if statements_only and r.get("found"):
         r = dict(r, usesSorry=False, usesNativeDecide=False,
                  nonstandardAxioms=[a for a in r.get("nonstandardAxioms", []) if a != "sorryAx"])
@@ -1171,11 +1199,11 @@ def judge(r: dict, replay: dict[str, str], hits: list[SourceHit], project: Path 
             continue
         flagged = False
         if d.get("kind") == "opaque":
-            review.append(f"project constant `{d['name']}` is `opaque`: its value is hidden from proofs and "
+            shared.append(f"project constant `{d['name']}` is `opaque`: its value is hidden from proofs and "
                           "from this audit")
             flagged = True
         for arg in d.get("ignoredArgs", []):
-            review.append(f"project definition `{d['name']}` never uses its argument `{arg}`: it is constant in it")
+            shared.append(f"project definition `{d['name']}` never uses its argument `{arg}`: it is constant in it")
             flagged = True
         if d.get("alwaysTrue"):
             vac.append(f"project definition `{d['name']}` is true for every input, so the statement is weaker "
@@ -1186,7 +1214,7 @@ def judge(r: dict, replay: dict[str, str], hits: list[SourceHit], project: Path 
             vac.append(f"project instance `{d['name']}` redefines `{d['libraryInstanceOverride']}` for library types: "
                        "notation in the statement may not mean what it looks like")
         if d.get("libraryInstanceSupplied"):
-            review.append(f"project instance `{d['name']}` supplies `{d['libraryInstanceSupplied']}`, which the "
+            shared.append(f"project instance `{d['name']}` supplies `{d['libraryInstanceSupplied']}`, which the "
                           "library lacks: check it is the standard notion")
         if d.get("implementedBy"):
             fail.append(f"`{d['name']}` has `implemented_by {d['implementedBy']}`")
@@ -1216,13 +1244,14 @@ def judge(r: dict, replay: dict[str, str], hits: list[SourceHit], project: Path 
             and not r.get("negativeConclusion")):
         review.append(f"no small instance satisfies all hypotheses ({w['searched']} tried)"
                       + (" - some could not be decided" if w.get("hypothesesUndecided") else ""))
+    review += [x for x in shared if x not in review]
     if fail:
-        return Verdict("FAIL", fail + vac, review, notes)
+        return Verdict("FAIL", fail + vac, review, notes, shared)
     if vac:
-        return Verdict("MISLEADING", vac, review, notes)
+        return Verdict("MISLEADING", vac, review, notes, shared)
     if review:
-        return Verdict("REVIEW", [], review, notes)
-    return Verdict("PASS", [], [], notes)
+        return Verdict("REVIEW", [], review, notes, shared)
+    return Verdict("PASS", [], [], notes, shared)
 
 # ---------------------------------------------------------------- report
 
@@ -1236,13 +1265,20 @@ MEANING = {
 
 
 def render(project: Path, reports: list[dict], verdicts: list[Verdict], hits: list[SourceHit],
-           replay: dict[str, str], claim: str | None, llm: dict[str, dict]) -> str:
+           replay: dict[str, str], claim: str | None, llm: dict[str, dict],
+           wide: list[tuple[str, int]] = ()) -> str:
     out = [f"# leanaudit report: `{project.name}`", ""]
     if claim:
         out += [f"**Claim being checked:** {claim}", ""]
     counts = {k: sum(v.level == k for v in verdicts) for k in ICON}
     out += ["| Verdict | Count | Meaning |", "|---|---|---|"]
     out += [f"| {ICON[k]} {k} | {counts[k]} | {MEANING[k]} |" for k in ICON]
+    if wide:
+        out += ["", "## Project-wide review (read once)", "",
+                "Each item is about a project definition or instance, not about one statement. It is listed "
+                "here once instead of under every theorem that uses it; a theorem with nothing else to "
+                "review is PASS.", "", "| Item | Theorems |", "|---|---|"]
+        out += [f"| {x.replace('|', '¦')} | {n} |" for x, n in wide]
     out += ["", "## Summary", "", "| Theorem | Verdict | Main reason |", "|---|---|---|"]
     for r, v in zip(reports, verdicts):
         reason = (v.reasons or v.review or ["no red flags"])[0].replace("|", "¦")
@@ -1280,6 +1316,8 @@ def render(project: Path, reports: list[dict], verdicts: list[Verdict], hits: li
             out.append(f"- ❗ {x}")
         for x in v.review:
             out.append(f"- 🔎 {x}")
+        for x in v.project:
+            out.append(f"- 🔎 (project-wide) {x}")
         for x in v.notes:
             out.append(f"- ℹ️ {x}")
         out.append(f"- Axioms: {', '.join('`'+a+'`' for a in r.get('axioms', [])) or 'none'}")
@@ -1583,11 +1621,13 @@ def main() -> None:
                         v.level = "REVIEW"
         pool.shutdown(wait=False, cancel_futures=True)
 
-    md = render(project, reports, verdicts, hits, replay, a.claim, llm)
+    wide = group_shared(verdicts)
+    md = render(project, reports, verdicts, hits, replay, a.claim, llm, wide)
     out = a.out or project / "leanaudit-report.md"
     out.write_text(md, encoding="utf-8")
     if a.json:
         a.json.write_text(json.dumps({"reports": reports, "verdicts": [v.__dict__ for v in verdicts],
+                                      "projectWide": [{"item": x, "theorems": n} for x, n in wide],
                                       "source": [h.__dict__ for h in hits], "replay": replay,
                                       "lean_log": log,
                                       "sandbox": {"deps": SANDBOX.deps, "dropped": SANDBOX.dropped}
@@ -1598,6 +1638,8 @@ def main() -> None:
         shutil.rmtree(SANDBOX.sanitized, ignore_errors=True)
     phase(f"done. report: {out}")
     worst = min((["FAIL", "MISLEADING", "REVIEW", "PASS"].index(v.level) for v in verdicts), default=3)
+    if wide:                      # the project-wide items still need their one human look
+        worst = min(worst, 2)
     sys.exit({0: 2, 1: 2, 2: 1, 3: 0}[worst])
 
 

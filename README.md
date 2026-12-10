@@ -461,14 +461,27 @@ Other fixes from the sweep:
 - Generic tokens such as `]` and `!` no longer count as project notation,
   and compiler-generated names and structure projections are not audited.
 
-**REVIEW** stays common: 181 of 1,031 on PFR and 1,547 of 2,723 on
-Carleson. Most of it is two items that a reader can dismiss once per
-project. *Project definition never uses its argument* is a type synonym
-such as `WithFunctionDistance x r := X`. *Project instance supplies a
-class the library lacks*, such as `DoublingMeasure → MeasureSpace`, is real
-information but repeats on every theorem that uses it. Neither is a false
-alarm, but on a project this size they bury the rest: they are the only
-items on 47 of PFR's REVIEW theorems and 341 of Carleson's.
+**REVIEW** was common: 181 of 1,031 on PFR and 1,547 of 2,723 on
+Carleson. Much of it came from items about a project definition, not about
+the statement. *Project definition never uses its argument* is a type
+synonym such as `WithFunctionDistance x r := X`. *Project instance supplies
+a class the library lacks*, such as `DoublingMeasure → MeasureSpace`, is
+real information. Neither is a false alarm, but each repeated on every
+theorem that uses the definition: `DoublingMeasure.toMeasureSpace` alone on
+1,058 Carleson theorems. They were the only items on 55 of PFR's REVIEW
+theorems and 968 of Carleson's.
+
+Such items (also `opaque` project constants) are now listed once, in a
+*Project-wide review* table at the top of the report, with the number of
+theorems each affects. A theorem with nothing else to review is PASS, with
+a note pointing to the table; the exit code still says REVIEW while the
+table is not empty. An item that affects one theorem stays on that theorem.
+Applied to the saved verdicts of these runs:
+
+| Project | REVIEW before | REVIEW after | Project-wide items |
+|---|---|---|---|
+| PFR | 181 | 126 | 5 |
+| Carleson | 1,547 | 580 | 23 |
 
 The JSON and Markdown reports of these runs are in the benchmark data
 release, under `bench/sweep/` (see "Raw results" below).
