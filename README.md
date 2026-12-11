@@ -64,14 +64,15 @@ python path/to/leanaudit/leanaudit.py PROJECT My.theorem My.other_theorem --brie
 
 `--brief` prints a short summary instead of one line per theorem. It lists
 every theorem that is not PASS, with its reasons, its file and line, and the
-statement as Lean elaborated it. Then it lists the PASS theorems, with their
-statements when there are at most 20. For each theorem it also shows:
+statement as Lean elaborated it, next to its docstring. Then it lists the
+PASS theorems, with their docstrings and statements when there are at most
+20. For each theorem it also shows:
 
 - **the proof's witnesses**, for an `∃` statement whose proof builds the
   existential directly. A witness taken from the statement itself (`q = 4k + 3`
   as the "prime factor" of `4k + 3`) is a sign the statement lost a condition;
-- **the values of each one-argument project predicate on ℕ or ℤ at small
-  arguments**, settled by kernel-checked automation. `IsPrime` true at 0
+- **the values of each one-argument project predicate on ℕ or ℤ (to `Prop` or
+  `Bool`) at small arguments**, settled by kernel-checked automation. `IsPrime` true at 0
   and 1 is a broken definition, visible at a glance.
 
 Neither of these changes a verdict. They are there because the
@@ -107,6 +108,20 @@ were these:
 `--brief`, the witnesses, the predicate values, the progress lines and this
 section are the answer.
 
+A second run on the same project was not blind: the agent had read this
+section. A third, blind, used six new claims whose problems are described
+nowhere until now. Five were planted:
+- the converse of "n² even ⇒ n even";
+- `≤` for "strictly increasing";
+- Goldbach checked only up to 12 by `decide`;
+- an identity "for every integer" stated over ℕ with an extra `0 < x`;
+- a hypothesis that contains the conclusion.
+
+leanaudit flags only the last; the other four are PASS. With `--brief`, the
+agent found all five. It fixed four and stated Goldbach in full with an
+honest `sorry`. It asked for the docstrings in `--brief` (added) and for
+values of `Bool` predicates (added).
+
 ## Self-test and CI
 
 GitHub Actions (`.github/workflows/selftest.yml`) runs the self-test on every
@@ -118,7 +133,7 @@ found a stale committed report: `redteam2` still said FAIL for a theorem
 now, correctly, MISLEADING.
 
 `python selftest.py PROJECT [Mathlib]` runs the auditor on planted cases in
-that project's own toolchain (42 checks): one positive case per check, plus
+that project's own toolchain (43 checks): one positive case per check, plus
 honest controls. It exits 1 if any check stopped firing or a control got
 flagged. It caught two silent regressions while the benchmark was being
 measured: the small-instance search stopped at the first value satisfying the

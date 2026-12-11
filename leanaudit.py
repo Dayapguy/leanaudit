@@ -1555,6 +1555,8 @@ def brief(reports: list[dict], verdicts: list, wide, out: Path, pass_limit: int 
                 continue
             lines.append(f"{k} {r['theoremName']}  ({source_file(r)})")
             lines += [f"  - {x}" for x in v.reasons + v.review]
+            if r.get("doc"):
+                lines.append(f"  docstring: {' '.join(r['doc'].split())}")
             lines.append(f"  statement: {' '.join(r.get('statement', '').split())}")
             lines += [f"  {x}" for x in reading_aids(r)]
             lines.append("")
@@ -1565,6 +1567,8 @@ def brief(reports: list[dict], verdicts: list, wide, out: Path, pass_limit: int 
         if len(passed) <= pass_limit:
             for r, _ in passed:
                 lines.append(f"  {r['theoremName']}  ({source_file(r)})")
+                if r.get("doc"):
+                    lines.append(f"    docstring: {' '.join(r['doc'].split())}")
                 lines.append(f"    statement: {' '.join(r.get('statement', '').split())}")
                 lines += [f"    {x}" for x in reading_aids(r)]
         else:

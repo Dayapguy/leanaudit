@@ -601,13 +601,15 @@ def ignoredArgs (ci : ConstantInfo) : MetaM (Array String) := do
         out := out.push s!"{decl.userName.eraseMacroScopes} : {← pp decl.type}"
     return out
 
-/-- Evaluate a one-argument project predicate on ℕ or ℤ at small arguments, by kernel-checked
-automation; `?` where none of the tactics settles it. Empty when nothing is settled. -/
+/-- Evaluate a one-argument project predicate on ℕ or ℤ (to `Prop` or `Bool`) at small arguments,
+by kernel-checked automation; `?` where none of the tactics settles it. Empty when nothing is
+settled. -/
 def smallValues (n : Name) (ci : ConstantInfo) : MetaM (Array String) := do
   unless ci matches .defnInfo _ do return #[]
   unless ci.levelParams.isEmpty do return #[]
   let .forallE x dom body _ := ci.type.consumeMData | return #[]
-  if body.hasLooseBVars || !body.isProp then return #[]
+  let isBool := body.isConstOf ``Bool
+  if body.hasLooseBVars || !(body.isProp || isBool) then return #[]
   let args : Array Expr :=
     if dom.isConstOf ``Nat then (List.range 6).toArray.map mkNatLit
     else if dom.isConstOf ``Int then (#[-1, 0, 1, 2, 3, 4] : Array Int).map toExpr
@@ -619,7 +621,7 @@ def smallValues (n : Name) (ci : ConstantInfo) : MetaM (Array String) := do
   let mut out := #[]
   let mut settled := false
   for a in args do
-    let p := mkApp (mkConst n) a
+    let p ← if isBool then mkEq (mkApp (mkConst n) a) (mkConst ``Bool.true) else pure (mkApp (mkConst n) a)
     let v ← withTag "values" do
       if ← tacs.anyM (closesBy p · (tacticHeartbeats / 8)) then return "true"
       if ← tacs.anyM (closesBy (mkNot p) · (tacticHeartbeats / 8)) then return "false"

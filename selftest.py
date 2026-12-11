@@ -120,6 +120,8 @@ theorem ok_neg (n : Nat) (h : n + 1 = 0) : False := by omega
 -- reading aids: a predicate's small values, and the witnesses a proof gives
 def IsP (p : Nat) : Prop := ∀ d, 1 < d → d < p → ¬ d ∣ p
 theorem c_values : ∃ p, 5 < p ∧ IsP p := sorry
+def isPB (p : Nat) : Bool := p ≥ 2 && (List.range p).all (fun d => d < 2 || p % d != 0)
+theorem c_values_bool : ∃ p, 5 < p ∧ isPB p = true := sorry
 theorem c_proof_witness (k : Nat) : ∃ q, q ∣ 4 * k + 3 := ⟨4 * k + 3, Nat.dvd_refl _⟩
 end SelfTest
 """
@@ -171,6 +173,7 @@ EXPECT = {
     "c_cast_trunc": hazard("cast_after_truncation"),
     "c_junk": hazard("junk_value"),
     "c_values": lambda r: any("p = 0: true" in v for d in r.get("userDecls", []) for v in d.get("smallValues") or []),
+    "c_values_bool": lambda r: any("p = 4: false" in v for d in r.get("userDecls", []) for v in d.get("smallValues") or []),
     "c_proof_witness": lambda r: any(w.startswith("q = 4 * k + 3") for w in r.get("proofWitnesses", [])),
 }
 
