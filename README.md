@@ -902,6 +902,36 @@ and text. Intervals are Wilson 95%.
   15 were rerun with "You have no tools and cannot run code: answer from
   reading alone." added to the system prompt, and all were graded.
 
+**Concrete-case probes (`--probe`), pilot.** Can Lean turn the model's
+reading into proofs and catch what the blind reading misses? Pilot on 100 of
+the 1,000 statements above, 25 per source and label (`bench/lts_probe.py`).
+Sonnet picks up to 5 test points from the English, then Lean evaluates the
+formal statement there. It costs 100 model calls, and the Lean side took about
+3 minutes on 4 cores.
+
+| Label | With points | A point settled by Lean | Flagged by probes | Not flagged by symbolic checks or MAJOR |
+|---|---|---|---|---|
+| flagged (50) | 39 | 25 | 5 | 0 |
+| confirmed (50) | 43 | 10 | 0 | 0 |
+
+- All 5 flags are real:
+  - two tautologies (`a n = a n`);
+  - `oeis-a142243`, false at `n = 3`;
+  - `oeis-a071713`, false at `(x, y, z) = (1, 2, -2)`;
+  - `mo-61848`, whose bound `p < 60` excludes primes the question covers.
+- None is new. The symbolic checks already make 3 of them MISLEADING, and
+  the blind reading grades the other 2 MAJOR.
+- So probes did not add recall here: 0 of 50 flagged statements, which is
+  less than 7% at 95% confidence. What they add is a Lean proof for some
+  model objections: 2 of the 34 MAJORs on flagged statements.
+- Only half of the flagged statements, and a fifth of the confirmed ones,
+  had a point that Lean could settle. These statements are about sequences
+  and objects that automation cannot compute (`sInf`, graph counts,
+  limits). Misformal-bench's competition problems give Lean more to work
+  with.
+- The full 1,000-statement run was not done. On this evidence it could only
+  narrow an upper bound of a few percent, for about 900 more model calls.
+
 **Mutation testing.** `#leanaudit_mutants` injects bugs into 120 confirmed
 statements that leanaudit passes, keeping only type-correct mutants that cheap
 automation can't prove equivalent to the original. It uses 8 operators:
@@ -1031,6 +1061,7 @@ The raw results, under `bench/heldout/` unless a path is given:
 - SAE: `sae.log`, with `bench/sae_blind.jsonl`;
 - the LLM layer: `bench/lts_llm.jsonl` (Sonnet), `bench/lts_llm_haiku.jsonl` (Haiku),
   `bench/lts_llm2.jsonl` (the 1,000-statement run, with `bench/lts_llm2_items.jsonl`);
+- the probe pilot: `bench/lts_probes.jsonl` (the model's points), `bench/lts_probe_results.jsonl`;
 - the tactic profile, aggregated from the full trace: `lts_tactic_profile.csv`;
 - per-check, per-tactic yield from the exhaustive traces: `tactic_traces.csv`;
 - the runs with the mined portfolio and guard discharge:
