@@ -268,7 +268,8 @@ With `--sandbox`:
 
 Verdicts with and without `--sandbox` were identical on all 74 theorems of
 `demo`, `redteam` and `redteam2`: level, reasons, review items, and kernel
-replay. On PFR (Mathlib) they were identical on all 1,031 theorems; see
+replay. On PFR (Mathlib) they were identical on all 1,031 theorems, and again on all
+1,037 in the December 11 rerun; see
 "Large real projects". `sandboxtest.py` passes: no file appears in the real home directory,
 no forged report gets through, the initializer is dropped, and the planted
 contradictory theorem is still MISLEADING. On the demo, a run took 5 s
@@ -424,7 +425,26 @@ Every theorem of two large Mathlib projects, plain mode, `--no-cache`, on
 a 4-vCPU, 16 GB Azure VM. Neither project played any part in building the
 checks.
 
-Final runs, one at a time, with all the fixes below:
+**Current runs** (December 11, 2026): the current code, with every fix below,
+on the projects' current commits: PFR `33488bf` (Lean 4.37.0-rc1) and
+Carleson `3778cdb` (Lean 4.36.0-rc1). The Mathlib self-test passed in both
+toolchains first. Kernel replay goes through `leanexport`, beside the audit.
+
+| Project | Theorems | Total | PASS / REVIEW / FAIL / MISLEADING | Kernel replay |
+|---|---|---|---|---|
+| PFR | 1,037 | 4 min 52 s | 902 / 127 / 6 / 2 | 72 of 72 modules ok |
+| PFR, `--sandbox` | 1,037 | 9 min 52 s | 902 / 127 / 6 / 2 | 72 of 72 modules ok |
+| Carleson | 2,723 | 48 min 25 s | 2,119 / 580 / 23 / 1 | 127 of 127 modules ok |
+
+PFR has 6 more theorems than in the first run: its `Solution` proofs, which
+were hidden before (below). The sandboxed run gave the same verdict, reasons
+and review items on all 1,037 theorems. Its time includes fetching and verifying
+the dependencies on a fresh machine, which later runs reuse; the split was
+not recorded. Most of Carleson's time is
+the statement audit; `--main-only` cuts it to 2.5 minutes (see the top of
+this README).
+
+**First runs** (December 8), before the fixes below, one at a time:
 
 | Project | Theorems | Audit | Kernel replay | Total | Peak memory | PASS / REVIEW / FAIL / MISLEADING |
 |---|---|---|---|---|---|---|
