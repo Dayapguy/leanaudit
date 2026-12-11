@@ -117,6 +117,10 @@ theorem ok_lt (n : Nat) (h : 2 ≤ n) : n < 2 * n := by omega
 -- a negative statement: `¬False` holds trivially, so it must not count as a refutation
 theorem ok_neg (n : Nat) (h : n + 1 = 0) : False := by omega
 
+-- reading aids: a predicate's small values, and the witnesses a proof gives
+def IsP (p : Nat) : Prop := ∀ d, 1 < d → d < p → ¬ d ∣ p
+theorem c_values : ∃ p, 5 < p ∧ IsP p := sorry
+theorem c_proof_witness (k : Nat) : ∃ q, q ∣ 4 * k + 3 := ⟨4 * k + 3, Nat.dvd_refl _⟩
 end SelfTest
 """
 
@@ -166,6 +170,8 @@ EXPECT = {
     "c_fin_wrap": hazard("fin_literal_wraps"),
     "c_cast_trunc": hazard("cast_after_truncation"),
     "c_junk": hazard("junk_value"),
+    "c_values": lambda r: any("p = 0: true" in v for d in r.get("userDecls", []) for v in d.get("smallValues") or []),
+    "c_proof_witness": lambda r: any(w.startswith("q = 4 * k + 3") for w in r.get("proofWitnesses", [])),
 }
 
 # structure-aware equivalence: (A, B) -> expected result

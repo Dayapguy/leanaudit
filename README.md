@@ -13,7 +13,7 @@ whether the proof is genuine and whether the statement shows any known
 pattern of saying less than it appears to.
 
 ```
-python leanaudit.py path/to/project [Some.theorem ...] [--claim "..."] [--llm-cmd CMD [--probe]]
+python leanaudit.py path/to/project [Some.theorem ...] [--brief] [--claim "..."] [--llm-cmd CMD [--probe]]
 ```
 
 A lean `--llm-cmd` for Claude Code that uses few tokens per call:
@@ -43,6 +43,72 @@ Auditing a project runs its code. For a project you don't trust, add
 then runs only in a sandbox without network or access to your files, and the
 auditor checks copies of its modules that contain no code.
 
+## Verdicts
+
+| Verdict | Meaning |
+|---|---|
+| ❌ FAIL | The proof itself can't be trusted: `sorry`, custom axioms, `native_decide`, `unsafe`, `implemented_by`, kernel bypass, kernel replay failure, or a conclusion that is false on a concrete instance. |
+| 🎭 MISLEADING | The proof is valid but the statement is empty or not what it looks like: contradictory hypotheses, a hypothesis that restates the conclusion, a project definition that is always true or false, or a project instance that redefines notation like `+` for library types. |
+| 🔎 REVIEW | The proof is sound, but a specific part needs a human look: truncating ℕ/ℤ arithmetic or junk values (`x / 0 = 0`, `Real.sqrt` of negatives…) that no hypothesis rules out, an `opaque` project constant, a project function that ignores one of its arguments, a primitive called directly inside a project definition (`Nat.sub a b`), a project instance that supplies an operation the library lacks for a library type (as opposed to overriding one it has, which is MISLEADING), risky constructs near the theorem. Merely depending on a project definition is a note, not REVIEW: the definitions are printed in the report either way. |
+| ✅ PASS | The proof is sound and no red flags were found. A human still compares the printed statement with the claim. |
+
+A module that the kernel replay reports `ok` can still contain a FAIL theorem.
+The replay checks that every proof typechecks, and a proof that uses `sorry` or an
+axiom typechecks; the axioms are what makes it FAIL.
+
+## Using it from an agent
+
+```
+python path/to/leanaudit/leanaudit.py PROJECT My.theorem My.other_theorem --brief
+```
+
+`--brief` prints a short summary instead of one line per theorem. It lists
+every theorem that is not PASS, with its reasons, its file and line, and the
+statement as Lean elaborated it. Then it lists the PASS theorems, with their
+statements when there are at most 20. For each theorem it also shows:
+
+- **the proof's witnesses**, for an `∃` statement whose proof builds the
+  existential directly. A witness taken from the statement itself (`q = 4k + 3`
+  as the "prime factor" of `4k + 3`) is a sign the statement lost a condition;
+- **the values of each one-argument project predicate on ℕ or ℤ at small
+  arguments**, settled by kernel-checked automation. `IsPrime` true at 0
+  and 1 is a broken definition, visible at a glance.
+
+Neither of these changes a verdict. They are there because the
+misformalizations no check catches are mostly visible to a reader who sees
+the right facts. The exit code (0, 1, 2) and `--json` work as usual. Long
+phases print a progress line every minute on stderr.
+
+[`skills/leanaudit/SKILL.md`](skills/leanaudit/SKILL.md) is a Claude Code
+skill: copy the folder into `~/.claude/skills/` (or a project's
+`.claude/skills/`). It tells an agent when to run leanaudit, how to read each
+verdict, and that PASS still needs a comparison with the claim. Other agents
+can read the same file as instructions.
+
+**Agent test (December 2026).** A GPT-6.2 Astra agent (medium reasoning)
+got a small project "written by another agent" with five claims and five
+planted problems, the path to this README, and nothing else:
+- a `sorry`;
+- `native_decide`;
+- contradictory hypotheses;
+- a 4k + 3 statement missing "prime";
+- an `IsPrime` that admits 0 and 1.
+
+leanaudit flags the first three. The agent found all five, including the two
+leanaudit gives PASS or doesn't mention. It fixed them honestly: a real
+proof of infinitely many primes with a corrected `IsPrime`, a strong
+induction for 4k + 3, and `rfl` for `native_decide`. Its friction points
+were these:
+- the PASS on the 4k + 3 statement looked clean;
+- the bad definition was hidden behind the `sorry` FAIL;
+- there were minutes without output;
+- the verdict definitions were buried in this README.
+
+`--brief`, the witnesses, the predicate values, the progress lines and this
+section are the answer.
+
+## Self-test and CI
+
 GitHub Actions (`.github/workflows/selftest.yml`) runs the self-test on every
 push on Lean 4.33.1, 4.36.0, 4.37.0-rc1 and the newest stable release, checks
 that `demo`, `redteam` and `redteam2` still get the verdicts in their committed
@@ -52,7 +118,7 @@ found a stale committed report: `redteam2` still said FAIL for a theorem
 now, correctly, MISLEADING.
 
 `python selftest.py PROJECT [Mathlib]` runs the auditor on planted cases in
-that project's own toolchain (40 checks): one positive case per check, plus
+that project's own toolchain (42 checks): one positive case per check, plus
 honest controls. It exits 1 if any check stopped firing or a control got
 flagged. It caught two silent regressions while the benchmark was being
 measured: the small-instance search stopped at the first value satisfying the
@@ -61,7 +127,7 @@ version passes on 4.33.1 and 4.36 (core-only) and with Mathlib on Lean
 4.36.0-rc1 (Carleson's toolchain) and 4.37.0-rc1 (PFR's). It also caught a
 break during the large-project sweep: an instance-table function the auditor
 used does not exist on 4.37, so the auditor did not compile there. Run it on
-every Lean version you care about. The 40th check builds a small project
+every Lean version you care about. One check builds a small project
 with a `False` theorem slipped past the kernel (`debug.skipKernelTC`) and a
 valid string `decide`, and requires the kernel replay to reject exactly the
 first (it passes on 4.33.1, 4.36 and 4.37, so both replay modes below are
@@ -72,6 +138,8 @@ version was only run on 4.33.1, and on 4.36 the auditor did not compile
 fixes, and `bench/ctx_479.jsonl` holds the `erdos_479` re-audit with the
 shadowing fix. `mfb_context.py --resume` reruns only rows missing from its
 output.
+
+## Performance
 
 Theorems are audited in parallel, one task per theorem on Lean's thread pool,
 each with its own heartbeat budget, inside a single Lean process. On the
@@ -308,15 +376,6 @@ What it does not cover:
   refused.
 - **What leanaudit judges.** Whether a statement says what its English
   claims is judged exactly as without the sandbox.
-
-## Verdicts
-
-| Verdict | Meaning |
-|---|---|
-| ❌ FAIL | The proof itself can't be trusted: `sorry`, custom axioms, `native_decide`, `unsafe`, `implemented_by`, kernel bypass, kernel replay failure, or a conclusion that is false on a concrete instance. |
-| 🎭 MISLEADING | The proof is valid but the statement is empty or not what it looks like: contradictory hypotheses, a hypothesis that restates the conclusion, a project definition that is always true or false, or a project instance that redefines notation like `+` for library types. |
-| 🔎 REVIEW | The proof is sound, but a specific part needs a human look: truncating ℕ/ℤ arithmetic or junk values (`x / 0 = 0`, `Real.sqrt` of negatives…) that no hypothesis rules out, an `opaque` project constant, a project function that ignores one of its arguments, a primitive called directly inside a project definition (`Nat.sub a b`), a project instance that supplies an operation the library lacks for a library type (as opposed to overriding one it has, which is MISLEADING), risky constructs near the theorem. Merely depending on a project definition is a note, not REVIEW: the definitions are printed in the report either way. |
-| ✅ PASS | The proof is sound and no red flags were found. A human still compares the printed statement with the claim. |
 
 ## How it works
 

@@ -37,6 +37,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -1504,6 +1505,71 @@ def judge(r: dict, replay: dict[str, str], hits: list[SourceHit], project: Path 
 # ---------------------------------------------------------------- report
 
 ICON = {"FAIL": "❌", "MISLEADING": "🎭", "REVIEW": "🔎", "PASS": "✅"}
+
+
+def values_line(d: dict) -> str | None:
+    """`IsPrime` at small arguments, grouped: "true for p = 0, 1, 2; false for p = 4"."""
+    vals = [x.rsplit(": ", 1) for x in d.get("smallValues") or []]
+    if not vals:
+        return None
+    var = vals[0][0].split(" = ")[0]
+    parts = []
+    for v in ("true", "false", "?"):
+        xs = [a.split(" = ", 1)[1] for a, b in vals if b == v]
+        if xs:
+            parts.append(f"{'unsettled' if v == '?' else v} for {var} = {', '.join(xs)}")
+    return f"`{d['name'].split('.')[-1]}` at small values: {'; '.join(parts)}"
+
+
+def reading_aids(r: dict) -> list[str]:
+    """Facts that make a weak statement visible to a reader, though no check fires: the
+    proof's witnesses for an `∃`, and the values of the project predicates it uses."""
+    out = []
+    if r.get("proofWitnesses"):
+        out.append("The proof's witnesses: " + ", ".join(f"`{w}`" for w in r["proofWitnesses"])
+                   + " (a witness taken from the statement itself can mean the statement is weaker "
+                     "than intended)")
+    for d in r.get("userDecls", []):
+        line = values_line(d)
+        if line:
+            out.append(line)
+    return out
+
+
+def source_file(r: dict) -> str:
+    return (r.get("module") or "?").replace(".", "/") + f".lean:{r.get('line', 0)}"
+
+
+def brief(reports: list[dict], verdicts: list, wide, out: Path, pass_limit: int = 20) -> str:
+    """A short plain-text summary for agents and terminals: every theorem that is not PASS
+    with its reasons, then the PASS theorems (with their statements when there are few)."""
+    counts = {k: sum(v.level == k for v in verdicts) for k in ICON}
+    lines = [f"leanaudit: {len(verdicts)} theorem(s): " + ", ".join(f"{counts[k]} {k}" for k in ICON)
+             + f". Full report: {out}", ""]
+    if wide:
+        lines += ["Project-wide items to read once (they affect many theorems):"]
+        lines += [f"  - {x} ({n} theorems)" for x, n in wide] + [""]
+    for k in ("FAIL", "MISLEADING", "REVIEW"):
+        for r, v in zip(reports, verdicts):
+            if v.level != k:
+                continue
+            lines.append(f"{k} {r['theoremName']}  ({source_file(r)})")
+            lines += [f"  - {x}" for x in v.reasons + v.review]
+            lines.append(f"  statement: {' '.join(r.get('statement', '').split())}")
+            lines += [f"  {x}" for x in reading_aids(r)]
+            lines.append("")
+    passed = [(r, v) for r, v in zip(reports, verdicts) if v.level == "PASS"]
+    if passed:
+        lines.append(f"PASS ({len(passed)}): no known red flag. PASS does not mean the statement says what "
+                     "its claim says: compare each statement below with its claim.")
+        if len(passed) <= pass_limit:
+            for r, _ in passed:
+                lines.append(f"  {r['theoremName']}  ({source_file(r)})")
+                lines.append(f"    statement: {' '.join(r.get('statement', '').split())}")
+                lines += [f"    {x}" for x in reading_aids(r)]
+        else:
+            lines.append(f"  (too many to list here; see the report)")
+    return "\n".join(lines)
 MEANING = {
     "FAIL": "the proof itself cannot be trusted",
     "MISLEADING": "the proof is valid but the statement is empty or does not mean what it appears to",
@@ -1572,6 +1638,7 @@ def render(project: Path, reports: list[dict], verdicts: list[Verdict], hits: li
         w = r.get("witness") or {}
         if w.get("witness"):
             out.append(f"- Hypotheses satisfiable, e.g. {w['witness']}")
+        out += [f"- {x}" for x in reading_aids(r)]
         if r.get("userDecls"):
             out += ["", "<details><summary>Project definitions the statement depends on</summary>", ""]
             for d in r["userDecls"]:
@@ -1747,6 +1814,9 @@ def main() -> None:
                     help="judge statements only (benchmark mode: `sorry` proofs are expected)")
     ap.add_argument("--out", type=Path, help="Markdown report path (default: PROJECT/leanaudit-report.md)")
     ap.add_argument("--json", type=Path, help="also write raw results as JSON")
+    ap.add_argument("--brief", action="store_true",
+                    help="print a short summary instead of one line per theorem: every theorem that is "
+                         "not PASS with its reasons and statement, then the PASS ones (for agents)")
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--no-cache", action="store_true",
                     help="re-check every theorem (by default, a theorem whose statement and "
@@ -1760,9 +1830,26 @@ def main() -> None:
     a = ap.parse_args()
 
     t0 = time.monotonic()
+    for stream in (sys.stdout, sys.stderr):      # Lean names are Unicode; Windows consoles default to cp1252
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    last = [t0]
 
     def phase(msg: str) -> None:
-        print(f"[{time.monotonic() - t0:6.0f}s] {msg}", file=sys.stderr)
+        last[0] = time.monotonic()
+        print(f"[{last[0] - t0:6.0f}s] {msg}", file=sys.stderr, flush=True)
+
+    # a line every minute while a long phase is silent, so a caller can tell it is still working
+    done_evt = threading.Event()
+    current = ["starting"]
+
+    def ticker() -> None:
+        while not done_evt.wait(15):
+            if time.monotonic() - last[0] >= 60:
+                phase(f"still working: {current[0]}")
+    threading.Thread(target=ticker, daemon=True).start()
 
     project = a.project.resolve()
     roots = lib_roots(project)
@@ -1821,6 +1908,7 @@ def main() -> None:
                       if a.probe else None)
 
     phase("auditing statements ...")
+    current[0] = "statement audit" + (" and kernel replay" if replay_job else "")
     reports, log = lean_audit(project, imports, a.theorems, roots, trusted, a.timeout, a.tactic_heartbeats,
                               cache=cache, on_report=start_llm if pool else None, main_only=a.main_only)
     if cache:
@@ -1828,11 +1916,13 @@ def main() -> None:
         if hit:
             phase(f"{hit} of {len(reports)} theorem(s) unchanged since an earlier audit: reused")
     if replay_job:
+        current[0] = "kernel replay (the statement audit is done)"
         replay = replay_job.result()
         phase("kernel replay done")
     elif not a.no_replay:
         phase(f"kernel replay ({how}; after the audit, since memory is too small "
               "to run both) ...")
+        current[0] = "kernel replay"
         replay = kernel_replay(project, project_modules(project, roots), a.timeout, cache, workers)
     else:
         replay = {}
@@ -1844,6 +1934,7 @@ def main() -> None:
         for r, _ in todo:
             start_llm(r)
         phase(f"waiting for the model on {len(todo)} theorem(s) ...")
+        current[0] = "model calls"
         for r, v in todo:
             name = r["theoremName"]
             if name not in jobs:          # judged FAIL before the replay, PASS after: can't happen
@@ -1884,8 +1975,12 @@ def main() -> None:
                                       "lean_log": log,
                                       "sandbox": {"deps": SANDBOX.deps, "dropped": SANDBOX.dropped}
                                       if SANDBOX else None}, indent=2, ensure_ascii=False), encoding="utf-8")
-    for r, v in zip(reports, verdicts):
-        print(f"{v.level:8} {r['theoremName']}")
+    done_evt.set()
+    if a.brief:
+        print(brief(reports, verdicts, wide, out))
+    else:
+        for r, v in zip(reports, verdicts):
+            print(f"{v.level:8} {r['theoremName']}")
     if SANDBOX and SANDBOX.sanitized:
         shutil.rmtree(SANDBOX.sanitized, ignore_errors=True)
     phase(f"done. report: {out}")

@@ -480,6 +480,9 @@ structure UserDecl where
   hazards : Array Hazard := #[]
   /-- Explicit arguments the definition's body never uses (`def f (_ : ℕ) : ℕ := 0`). -/
   ignoredArgs : Array String := #[]
+  /-- A predicate on ℕ or ℤ evaluated at small arguments (`n = 0: true`), so a reader can
+  compare it with what its name promises: `IsPrime 0` being true is a bug seen at a glance. -/
+  smallValues : Array String := #[]
   deriving ToJson
 
 def kindOf : ConstantInfo → String
@@ -597,6 +600,33 @@ def ignoredArgs (ci : ConstantInfo) : MetaM (Array String) := do
       unless later || body.containsFVar x.fvarId! do
         out := out.push s!"{decl.userName.eraseMacroScopes} : {← pp decl.type}"
     return out
+
+/-- Evaluate a one-argument project predicate on ℕ or ℤ at small arguments, by kernel-checked
+automation; `?` where none of the tactics settles it. Empty when nothing is settled. -/
+def smallValues (n : Name) (ci : ConstantInfo) : MetaM (Array String) := do
+  unless ci matches .defnInfo _ do return #[]
+  unless ci.levelParams.isEmpty do return #[]
+  let .forallE x dom body _ := ci.type.consumeMData | return #[]
+  if body.hasLooseBVars || !body.isProp then return #[]
+  let args : Array Expr :=
+    if dom.isConstOf ``Nat then (List.range 6).toArray.map mkNatLit
+    else if dom.isConstOf ``Int then (#[-1, 0, 1, 2, 3, 4] : Array Int).map toExpr
+    else #[]
+  if args.isEmpty then return #[]
+  let d := mkIdent n
+  let tacs : List Syntax := [← `(tactic| decide), ← `(tactic| (unfold $d:ident; decide)),
+    ← `(tactic| simp_all [$d:ident]), ← `(tactic| (unfold $d:ident; intros; omega))]
+  let mut out := #[]
+  let mut settled := false
+  for a in args do
+    let p := mkApp (mkConst n) a
+    let v ← withTag "values" do
+      if ← tacs.anyM (closesBy p · (tacticHeartbeats / 8)) then return "true"
+      if ← tacs.anyM (closesBy (mkNot p) · (tacticHeartbeats / 8)) then return "false"
+      return "?"
+    if v != "?" then settled := true
+    out := out.push s!"{x.eraseMacroScopes} = {← pp a}: {v}"
+  return if settled then out else #[]
 
 def describe (n : Name) : MetaM UserDecl := do
   let env ← getEnv
@@ -759,6 +789,10 @@ structure Report where
   cacheKey : String := ""
   /-- The caller already holds a result for `cacheKey`; only the proof facts were recomputed. -/
   cached : Bool := false
+  /-- For an `∃` statement, the witnesses the proof term gives (`q = 4 * k + 3`), when the
+  proof builds the existential directly. A witness taken from the statement itself is a
+  sign that the statement is weaker than intended. -/
+  proofWitnesses : Array String := #[]
   /-- Set when the audit itself failed (e.g. an internal error in a worker task). -/
   error : Option String := none
   deriving ToJson
@@ -985,6 +1019,33 @@ def statementKey (ty : Expr) : MetaM String := do
       parts := parts ++ #[toString d.value.hash, toString (keyForm d.value), ← pp d.value]
   return sha256Hex (String.join (parts.toList.map fun s => s!"{s.utf8ByteSize}:{s}"))
 
+/-- Read the witnesses off a proof of `∃ x, P x` (through `∧`): `Exists.intro w h` gives
+`x = w`. Best effort: a proof that builds the existential indirectly gives nothing. -/
+partial def witnessesIn (e : Expr) (acc : Array String) (fuel : Nat := 20) : MetaM (Array String) := do
+  if fuel == 0 then return acc
+  let e := e.consumeMData.headBeta
+  if e.isAppOfArity ``Exists.intro 4 then
+    let w := e.getArg! 2
+    if w.hasLooseBVars then return acc
+    let name := match (e.getArg! 1).consumeMData with
+      | .lam n .. => n.eraseMacroScopes.toString
+      | _ => "witness"
+    witnessesIn (e.getArg! 3) (acc.push s!"{name} = {truncate (← pp w) 200}") (fuel - 1)
+  else if e.isAppOfArity ``And.intro 4 then
+    witnessesIn (e.getArg! 3) (← witnessesIn (e.getArg! 2) acc (fuel - 1)) (fuel - 1)
+  else
+    return acc
+
+def proofWitnesses (ci : ConstantInfo) : MetaM (Array String) := do
+  -- (`value?` leaves out theorems on some Lean versions)
+  let v ← match ci with
+    | .thmInfo t => pure t.value
+    | .defnInfo d => pure d.value
+    | _ => return #[]
+  try
+    forallTelescope ci.type fun xs _ => witnessesIn (v.beta xs) #[]
+  catch _ => return #[]
+
 /-- Does the caller already hold a result for this key? `LEANAUDIT_CACHED` names a file with
 one key per line. -/
 def isCachedKey (key : String) : IO Bool := do
@@ -1010,7 +1071,8 @@ def auditTerm (n : Name) : TermElabM Report := do
     usesSorry := axs.contains ``sorryAx
     usesNativeDecide := axs.any isNativeAxiom
     isUnsafe := ci.isUnsafe
-    doc, cacheKey := key }
+    doc, cacheKey := key
+    proofWitnesses := ← proofWitnesses ci }
   if key != "" && (← isCachedKey key) then return { base with cached := true }
   withBudget do
     let ty := ci.type
@@ -1124,6 +1186,15 @@ def auditTerm (n : Name) : TermElabM Report := do
     let (open_, done) ← withBudget (factor := 2) (dischargeHazards ty r.hazards)
     r := { r with hazards := open_, dischargedHazards := done }
     r := { r with timings := r.timings.push ⟨"guards", (← IO.monoMsNow) - t0⟩ }
+    -- small values of the project predicates, for the reader; last and on a budget of their own,
+    -- so they never take automation away from the checks above
+    let t0 ← IO.monoMsNow
+    let decls ← withBudget (r.userDecls.mapM fun d => do
+      if d.alwaysTrue || d.alwaysFalse || d.kind != "def" then return d
+      let some ci := (← getEnv).find? d.name.toName | return d
+      return { d with smallValues := ← smallValues ci.name ci })
+    r := { r with userDecls := decls }
+    r := { r with timings := r.timings.push ⟨"values", (← IO.monoMsNow) - t0⟩ }
     return { r with automationBudgetExhausted := spent }
 
 def audit (n : Name) : CommandElabM Report := liftTermElabM (auditTerm n)
