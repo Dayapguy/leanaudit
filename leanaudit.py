@@ -1596,6 +1596,8 @@ def render(project: Path, reports: list[dict], verdicts: list[Verdict], hits: li
     out += ["", "## Summary", "", "| Theorem | Verdict | Main reason |", "|---|---|---|"]
     for r, v in zip(reports, verdicts):
         reason = (v.reasons or v.review or ["no red flags"])[0].replace("|", "¦")
+        if v.level == "PASS" and reading_aids(r):
+            reason += " (read the proof's witnesses or predicate values in its details)"
         out.append(f"| `{r['theoremName']}` | {ICON[v.level]} {v.level} | {reason} |")
     out += ["", "## Kernel replay (`leanchecker`)", ""]
     out += [f"- `{m}`: {s}" for m, s in replay.items()] or ["- skipped"]
