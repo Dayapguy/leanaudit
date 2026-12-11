@@ -96,6 +96,35 @@ jobs:
         if: always()
         run: python sandboxtest.py leanprover/lean4:v4.36.0
 
+  action:
+    name: the GitHub Action, on demo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Every theorem, failing nothing
+        id: all
+        uses: ./
+        with:
+          project: demo
+          fail-on: never
+      - name: Only honest theorems, default policy
+        id: honest
+        uses: ./
+        with:
+          project: demo
+          theorems: Demo.honest_add_comm Demo.honest_sum_bound
+      - name: Check the outputs
+        env:
+          ALL: ${{ steps.all.outputs.exit-code }}
+          HONEST: ${{ steps.honest.outputs.exit-code }}
+          JSON: ${{ steps.honest.outputs.json }}
+        run: |
+          echo "all: $ALL, honest: $HONEST"
+          test "$ALL" = 2
+          test "$HONEST" = 0
+          test -s "$JSON"
+
   mathlib:
     name: selftest with Mathlib (PFR's pin)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

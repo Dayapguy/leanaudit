@@ -1,0 +1,106 @@
+name: leanaudit
+description: >-
+  Check that Lean 4 theorems genuinely prove what they claim: sorry, custom axioms,
+  native_decide, kernel bypasses, vacuous or degenerate statements. Writes a short
+  summary on the run page and the full report as files.
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  project:
+    description: Lake project directory, relative to the workspace.
+    default: "."
+  theorems:
+    description: Space-separated fully qualified theorem names to audit. Empty audits every theorem.
+    default: ""
+  fail-on:
+    description: >-
+      Which verdicts fail the step: "fail" (FAIL or MISLEADING, the default), "review"
+      (also REVIEW and project-wide review items), or "never".
+    default: fail
+  args:
+    description: Extra leanaudit arguments, such as --main-only or --sandbox.
+    default: ""
+  mathlib-cache:
+    description: >-
+      Fetch Mathlib's prebuilt cache before building: "auto" (when the project depends
+      on Mathlib), "true" or "false".
+    default: auto
+
+outputs:
+  exit-code:
+    description: leanaudit's exit code (0 all PASS, 1 something needs REVIEW, 2 FAIL or MISLEADING).
+    value: ${{ steps.audit.outputs.exit-code }}
+  report:
+    description: Path of the Markdown report.
+    value: ${{ steps.audit.outputs.report }}
+  json:
+    description: Path of the JSON results.
+    value: ${{ steps.audit.outputs.json }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install elan
+      shell: bash
+      run: |
+        if ! command -v lake > /dev/null 2>&1 && [ ! -x "$HOME/.elan/bin/lake" ]; then
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+        fi
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+    - name: Mathlib cache
+      shell: bash
+      working-directory: ${{ inputs.project }}
+      env:
+        MODE: ${{ inputs.mathlib-cache }}
+      run: |
+        export PATH="$HOME/.elan/bin:$PATH"
+        if [ "$MODE" = true ] || { [ "$MODE" = auto ] && grep -q '"name": *"mathlib"' lake-manifest.json 2> /dev/null; }; then
+          lake exe cache get
+        fi
+
+    - name: leanaudit
+      id: audit
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        THEOREMS: ${{ inputs.theorems }}
+        ARGS: ${{ inputs.args }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        export PATH="$HOME/.elan/bin:$PATH"
+        set -f                          # theorem names and arguments are split on spaces, never globbed
+        out="$RUNNER_TEMP/leanaudit"
+        mkdir -p "$out"
+        rm -f "$out/leanaudit.json"
+        set +e
+        python3 "$GITHUB_ACTION_PATH/leanaudit.py" "$PROJECT" $THEOREMS $ARGS --brief \
+          --out "$out/leanaudit-report.md" --json "$out/leanaudit.json" > "$out/brief.txt"
+        code=$?
+        set -e
+        cat "$out/brief.txt"
+        {
+          echo "exit-code=$code"
+          echo "report=$out/leanaudit-report.md"
+          echo "json=$out/leanaudit.json"
+        } >> "$GITHUB_OUTPUT"
+        if [ ! -s "$out/leanaudit.json" ]; then
+          # an error before any verdict (the build failed, no lean_lib, ...): always fails the step
+          echo "::error title=leanaudit::the audit did not complete (exit code $code); see the log above"
+          exit 1
+        fi
+        {
+          echo "## leanaudit"
+          echo
+          echo '```'
+          head -c 60000 "$out/brief.txt"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        case "$FAIL_ON" in
+          never) exit 0 ;;
+          review) [ "$code" -eq 0 ] || exit "$code" ;;
+          *) [ "$code" -ne 2 ] || exit 2 ;;
+        esac

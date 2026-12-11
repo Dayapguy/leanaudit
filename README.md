@@ -122,6 +122,42 @@ agent found all five. It fixed four and stated Goldbach in full with an
 honest `sorry`. It asked for the docstrings in `--brief` (added) and for
 values of `Bool` predicates (added).
 
+## In GitHub Actions
+
+```yaml
+on: [push, pull_request]
+jobs:
+  leanaudit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Dayapguy/leanaudit@COMMIT_SHA   # pin a commit: this repository has no release tags yet
+        with:
+          theorems: MyProject.main_theorem MyProject.other_theorem   # empty: every theorem
+```
+
+The action installs elan if needed and fetches Mathlib's prebuilt cache when
+the project depends on Mathlib. It runs leanaudit with `--brief`, prints the
+summary in the log and on the run's summary page, and writes the Markdown and
+JSON reports.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `project` | `.` | the Lake project directory |
+| `theorems` | (all) | space-separated theorem names |
+| `fail-on` | `fail` | `fail`: FAIL or MISLEADING fail the step; `review`: REVIEW too; `never` |
+| `args` | | extra arguments, such as `--main-only` or `--sandbox` |
+| `mathlib-cache` | `auto` | `auto`, `true` or `false` |
+
+Outputs: `exit-code`, `report` and `json` (paths). If the audit stops before
+any verdict (for example the build fails), the step fails whatever `fail-on`
+says. To keep the reports, add an `actions/upload-artifact` step with
+`${{ steps.<id>.outputs.report }}`. On a public repository GitHub's hosted
+runners are free and have 16 GB, enough for most Mathlib projects (in PFR's
+full audit the largest process peaked at about 4 GB). For a larger or private
+project, any runner works, including third-party ones such as Blacksmith or
+Depot: only `runs-on` changes. leanaudit's own CI runs the action on `demo`.
+
 ## Self-test and CI
 
 GitHub Actions (`.github/workflows/selftest.yml`) runs the self-test on every
