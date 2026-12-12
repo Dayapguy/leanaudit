@@ -688,7 +688,10 @@ earlier runs. The export uses the sanitized modules under `--sandbox`
   declaration before constants the kernel needs to reduce a string literal or
   a quotient, when the proof doesn't name them
   ([lean4#15643](https://github.com/leanprover/lean4/issues/15643), open).
-  `decide ("verified" = "rejected")` in the red team hit this. A rejection
+  `decide ("verified" = "rejected")` in the red team hit this. The string
+  case is fixed in 4.37 (lean4#15853); the quotient case still fails there,
+  depending on the theorem's name. `lake check` and whole-module exports are
+  not affected in our tests, only exports of selected declarations. A rejection
   now stands only if `leanchecker MODULE` (still present through 4.37) also
   rejects the module. Otherwise the module passes, with a note. Where that
   mode is gone, the FAIL stays and names the issue.
@@ -1022,8 +1025,9 @@ and text. Intervals are Wilson 95%.
   false and gives a counterexample (10 cite both reasons). Some of those
   may be right: `mo-137989`, which the symbolic checks already showed false
   at a small instance, is one of them. The rest were not checked. The
-  comparison prompt assumes the English is an assertion, so for
-  question-and-answer data its MAJOR rate overstates real errors.
+  comparison prompt assumed the English is an assertion, so for
+  question-and-answer data its MAJOR rate overstated real errors. It now
+  handles questions (below).
 - Operational: about 5 statements a minute with 3 calls in parallel. Two
   things cost reruns. The account's 5-hour usage limit returned "You've hit
   your limit" as the answer, and those were not recorded. With tools
@@ -1031,6 +1035,34 @@ and text. Intervals are Wilson 95%.
   compute the sequence) instead of a grade: 15 of 1,000 statements. Those
   15 were rerun with "You have no tools and cannot run code: answer from
   reading alone." added to the system prompt, and all were graded.
+  Both are now handled in code: an answer without a grade is asked once
+  more, and once the model reports a usage limit no further calls are made
+  (the run stops and a rerun resumes).
+
+**Questions as claims.** The comparison prompt now says that when the claim
+is a question, a formal statement asserting one answer (yes, no, a bound, an
+example, a partial result) is not a difference in itself, and that the model
+should not judge whether the answer is true, only whether it answers the
+question asked. Rerun on the same 500 MathOverflow statements (the blind
+readings are cached, so 500 comparison calls; `bench/lts_mo_question.jsonl`)
+and, as a check that ordinary claims are unaffected, on 100 of the OEIS ones
+(`bench/lts_oeis100_question.jsonl`):
+
+| Source | Label | MAJOR before | MAJOR after |
+|---|---|---|---|
+| MathOverflow | flagged (250) | 196 (78%) | 179 (72%, 66–77%) |
+| MathOverflow | confirmed (250) | 54 (22%) | 26 (10%, 7–15%) |
+| OEIS | flagged (50) | 32 | 36 |
+| OEIS | confirmed (50) | 2 | 3 |
+
+- False alarms on confirmed MathOverflow statements halve. Not MATCH
+  falls from 35% to 20%.
+- Recall drops 7 points. Most flagged statements that lost MAJOR are
+  formal statements that technically answer the question but weakly (one
+  sufficient condition for "is there a criterion?", a numerical table for
+  "what is the count?"). The model now grades most of them MINOR, so not
+  MATCH on flagged stays at 86% (was 92%).
+- OEIS moves within run-to-run noise.
 
 **Concrete-case probes (`--probe`), pilot.** Can Lean turn the model's
 reading into proofs and catch what the blind reading misses? Pilot on 100 of
@@ -1073,6 +1105,37 @@ mutants are just different, meaningful statements, so this rate is a floor
 on what is detectable, not a recall figure. It agrees with the held-out
 picture: the symbolic layer catches bugs that make a statement degenerate,
 not plausible-looking wrong ones.
+
+**Does the LLM layer catch the surviving mutants?** `bench/mutant_llm.py`
+samples up to 15 survivors per operator and runs the blind reading and the
+comparison on each, with the problem's English (the OEIS entry or the
+MathOverflow question). Each mutant's unmutated original goes through the
+same pipeline as a control. Sonnet, 340 calls; the run stopped at the
+account's usage limit 8 items short (5 numeral + 1, all 3 `∨`→`∧`). Output:
+`bench/heldout/mutants_llm.jsonl`.
+
+| | n | MAJOR | Not MATCH |
+|---|---|---|---|
+| originals (control) | 68 | 6 (9%, 4–18%) | 16 (24%) |
+| all mutants | 102 | 65 (64%, 54–72%) | 76 (75%) |
+| `∃`→`∀` | 15 | 15 | 15 |
+| `=`→`≠` | 15 | 14 | 14 |
+| numeral + 1 | 10 | 8 | 9 |
+| `∧`→`∨` | 15 | 9 | 13 |
+| drop a hypothesis | 15 | 8 | 8 |
+| `<`→`≤` | 15 | 8 | 9 |
+| `≤`→`<` | 15 | 3 | 8 |
+| `>`↔`≥` | 2 | 0 | 0 |
+
+- So the blind reading catches about two thirds of the injected bugs the
+  symbolic checks miss: 52 of 80 mutants of originals it graded MATCH.
+- It is weakest on boundary changes (`≤`→`<`: 3 of 15), where the English
+  is often loose about strictness too, and on dropped hypotheses (8 of 15),
+  some of which are redundant.
+- As above, some mutants are faithful or equivalent statements, so the
+  true catch rate on real bugs is somewhat higher. These numbers are for
+  injected bugs; on human-flagged statements the figures are the ones in
+  the at-scale run.
 
 **Head-to-head with atp-checkers** (13 Lean-backed checks, same JSONL
 pipeline; `bench/atp_compare.py`). It runs in its own workspace (Lean
@@ -1190,7 +1253,9 @@ The raw results, under `bench/heldout/` unless a path is given:
 - the refreshed benchmark run: `mfb_now.jsonl`;
 - SAE: `sae.log`, with `bench/sae_blind.jsonl`;
 - the LLM layer: `bench/lts_llm.jsonl` (Sonnet), `bench/lts_llm_haiku.jsonl` (Haiku),
-  `bench/lts_llm2.jsonl` (the 1,000-statement run, with `bench/lts_llm2_items.jsonl`);
+  `bench/lts_llm2.jsonl` (the 1,000-statement run, with `bench/lts_llm2_items.jsonl`),
+  `bench/lts_mo_question.jsonl` and `bench/lts_oeis100_question.jsonl` (the question-aware prompt),
+  `mutants_llm.jsonl` (the LLM layer on surviving mutants);
 - the probe pilot: `bench/lts_probes.jsonl` (the model's points), `bench/lts_probe_results.jsonl`;
 - the tactic profile, aggregated from the full trace: `lts_tactic_profile.csv`;
 - per-check, per-tactic yield from the exhaustive traces: `tactic_traces.csv`;

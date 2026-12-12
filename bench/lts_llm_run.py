@@ -78,6 +78,8 @@ def main() -> None:
                     continue                       # not recorded: a rerun retries it
                 fh.write(json.dumps(res, ensure_ascii=False) + "\n")
                 fh.flush()
+        if leanaudit.USAGE_LIMIT.is_set():
+            print("stopped: the model hit its usage limit. Rerun later to resume.", file=sys.stderr)
     summary([json.loads(l) for l in a.out.read_text(encoding="utf-8").splitlines() if l.strip()])
 
 

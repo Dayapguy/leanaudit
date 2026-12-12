@@ -1696,6 +1696,14 @@ up to N"), wording, context the claim mentions only in passing, or conventions a
 degenerate values the claim leaves unspecified (n = 0, empty sets, x / 0 = 0), unless
 such a convention makes the statement trivial or false.
 
+If the claim is a question or asks for something open-ended (is it true that...?, how
+big can C be?, what is known?), the formal statement may assert one answer to it: yes,
+no, a particular bound, an example, or a partial result. That is how such questions are
+formalized, so asserting an answer, or settling only one of several questions, is not a
+difference, and do not try to decide whether the asserted answer is true. Judge only
+whether it answers the question that was asked: the same objects, hypotheses and
+quantifiers, and nothing that makes it trivial.
+
 Answer on the first line with exactly one word:
 MATCH  - same mathematics, up to the conventions above
 MINOR  - a real difference, but a careful reader would accept it or fix it in a minute
@@ -1720,6 +1728,7 @@ def split_cmd(cmd: str) -> list[str]:
 
 
 CACHE_DIR = Path(os.environ.get("LEANAUDIT_CACHE", Path.home() / ".cache" / "leanaudit" / "llm"))
+USAGE_LIMIT = threading.Event()     # set once the model command reports a usage limit
 
 
 def ask(cmd: str, prompt: str, sample: int = 0) -> str:
@@ -1730,6 +1739,8 @@ def ask(cmd: str, prompt: str, sample: int = 0) -> str:
     cached = CACHE_DIR / f"{key}.txt"
     if cached.exists():
         return cached.read_text(encoding="utf-8")
+    if USAGE_LIMIT.is_set():            # every further call would fail too: don't burn them
+        return "(command failed: usage limit reached)"
     for _attempt in range(2):
         try:
             p = subprocess.run(split_cmd(cmd), input=prompt, capture_output=True,
@@ -1737,7 +1748,10 @@ def ask(cmd: str, prompt: str, sample: int = 0) -> str:
         except subprocess.TimeoutExpired:
             continue
         ans = p.stdout.strip()
-        if ans and p.returncode == 0 and "hit your" not in ans[:200].lower():
+        if "hit your" in ans[:200].lower():
+            USAGE_LIMIT.set()
+            return f"(command failed: usage limit reached: {ans[:200]})"
+        if ans and p.returncode == 0:
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
             cached.write_text(ans, encoding="utf-8")
             return ans
@@ -1769,9 +1783,13 @@ def backtranslate(cmd: str, r: dict, claim: str | None, votes: int = 1) -> dict:
 
 
 def compare_once(cmd: str, claim: str, reading: str, sample: int = 0) -> dict:
-    ans = ask(cmd, COMPARE_PROMPT.format(claim=claim, reading=reading), sample).strip()
-    first, _, rest = ans.partition("\n")
-    words = set(re.findall(r"\b(MATCH|MINOR|MAJOR)\b", first.upper()))
+    prompt = COMPARE_PROMPT.format(claim=claim, reading=reading)
+    for k in (sample, sample + 1000):   # an answer without a grade (code, a refusal): ask once more
+        ans = ask(cmd, prompt, k).strip()
+        first, _, rest = ans.partition("\n")
+        words = set(re.findall(r"\b(MATCH|MINOR|MAJOR)\b", first.upper()))
+        if words or ans.startswith("(command failed"):
+            break
     # conservative: if the model hedges between several grades, keep the most severe
     return {"match": next((w for w in SEVERITY if w in words), "UNCLEAR"), "why": rest.strip() or first}
 
