@@ -14,6 +14,8 @@ definitions, the same English, the same format, and a statement reviewers confir
 The English is the OEIS entry (OEIS statements) or the MathOverflow question, as in
 `lts_llm_prep.py`. Statements whose file states the claim as a separate `claim`
 definition are skipped, since that definition would show the model the original.
+So are statements cut at 600 characters (older mutation runs stored only that much):
+a cut can hide the mutation. The summary leaves out results for such statements too.
 Resumable: ids already in the output are skipped.
 """
 from __future__ import annotations
@@ -50,7 +52,15 @@ def defs_only(body: str) -> str | None:
     return out.strip() if "theorem main" not in out else None
 
 
-def summary(res: list[dict]) -> None:
+TRUNCATED = 600     # mutation_run.py used to keep only this many characters of a statement
+
+
+def summary(res: list[dict], rows: list[dict]) -> None:
+    stmt = {r["name"]: r["statement"] for r in rows}
+    cut = {n for n, st in stmt.items() if len(st) >= TRUNCATED}
+    dropped = [r for r in res if r["name"] in cut or r["base"] in cut]
+    res = [r for r in res if r not in dropped]
+    print(f"left out {len(dropped)} results whose statement or original was cut at {TRUNCATED} characters")
     by = defaultdict(list)
     for r in res:
         by[r["op"] or "original"].append(r)
@@ -70,6 +80,14 @@ def summary(res: list[dict]) -> None:
     if paired:
         k = sum(r["match"] == "MAJOR" for r in paired)
         print(f"mutants of originals graded MATCH: {k}/{len(paired)} MAJOR ({wilson(k, len(paired))})")
+    # the sample is balanced per operator; weight each operator by its share of all survivors
+    surv = Counter(r["op"] for r in rows if r["op"] and r["level"] in ("PASS", "REVIEW"))
+    rate = {op: sum(r["match"] == "MAJOR" for r in s) / len(s) for op, s in by.items() if op != "original"}
+    covered = sum(surv[op] for op in rate)
+    if covered:
+        est = sum(rate[op] * surv[op] for op in rate) / covered
+        print(f"MAJOR weighted by each operator's share of survivors: {100 * est:.0f}% "
+              f"(operators covering {covered} of {sum(surv.values())} survivors)")
 
 
 def main() -> None:
@@ -116,7 +134,8 @@ def main() -> None:
             for r in pool:
                 if took == a.per_op:
                     break
-                if context(r["original"]):
+                if (context(r["original"]) and len(r["statement"]) < TRUNCATED
+                        and len(originals[r["original"]]["statement"]) < TRUNCATED):
                     picked.append(r)
                     took += 1
             print(f"{op}: {took} of {len(pool)} survivors", file=sys.stderr)
@@ -147,7 +166,8 @@ def main() -> None:
                 fh.flush()
         if leanaudit.USAGE_LIMIT.is_set():
             print("stopped: the model hit its usage limit. Rerun later to resume.", file=sys.stderr)
-    summary([json.loads(l) for l in a.out.read_text(encoding="utf-8").splitlines() if l.strip()])
+    rows = [json.loads(l) for l in a.mutants.read_text(encoding="utf-8").splitlines() if l.strip()]
+    summary([json.loads(l) for l in a.out.read_text(encoding="utf-8").splitlines() if l.strip()], rows)
 
 
 if __name__ == "__main__":

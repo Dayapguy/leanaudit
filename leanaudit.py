@@ -1731,17 +1731,18 @@ CACHE_DIR = Path(os.environ.get("LEANAUDIT_CACHE", Path.home() / ".cache" / "lea
 USAGE_LIMIT = threading.Event()     # set once the model command reports a usage limit
 
 
-def ask(cmd: str, prompt: str, sample: int = 0) -> str:
+def ask(cmd: str, prompt: str, sample: int = 0, valid=None) -> str:
     """Run the model command on a prompt. Answers are cached on disk by
     (command, prompt, sample), so reruns are free; `sample` > 0 asks for an
-    independent extra answer to the same prompt (for majority votes)."""
+    independent extra answer to the same prompt (for majority votes). With `valid`,
+    an answer it rejects is returned but not cached, so a rerun asks again."""
     key = hashlib.sha256(f"{cmd}|{sample}|{prompt}".encode()).hexdigest()
     cached = CACHE_DIR / f"{key}.txt"
     if cached.exists():
         return cached.read_text(encoding="utf-8")
-    if USAGE_LIMIT.is_set():            # every further call would fail too: don't burn them
-        return "(command failed: usage limit reached)"
     for _attempt in range(2):
+        if USAGE_LIMIT.is_set():        # every further call would fail too: don't burn them
+            return "(command failed: usage limit reached)"
         try:
             p = subprocess.run(split_cmd(cmd), input=prompt, capture_output=True,
                                text=True, encoding="utf-8", errors="replace", timeout=300)
@@ -1751,7 +1752,7 @@ def ask(cmd: str, prompt: str, sample: int = 0) -> str:
         if "hit your" in ans[:200].lower():
             USAGE_LIMIT.set()
             return f"(command failed: usage limit reached: {ans[:200]})"
-        if ans and p.returncode == 0:
+        if ans and p.returncode == 0 and (valid is None or valid(ans)):
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
             cached.write_text(ans, encoding="utf-8")
             return ans
@@ -1782,12 +1783,16 @@ def backtranslate(cmd: str, r: dict, claim: str | None, votes: int = 1) -> dict:
     return out
 
 
+def grade_words(ans: str) -> set[str]:
+    return set(re.findall(r"\b(MATCH|MINOR|MAJOR)\b", ans.strip().partition("\n")[0].upper()))
+
+
 def compare_once(cmd: str, claim: str, reading: str, sample: int = 0) -> dict:
     prompt = COMPARE_PROMPT.format(claim=claim, reading=reading)
     for k in (sample, sample + 1000):   # an answer without a grade (code, a refusal): ask once more
-        ans = ask(cmd, prompt, k).strip()
+        ans = ask(cmd, prompt, k, valid=grade_words).strip()   # ungraded answers aren't cached
         first, _, rest = ans.partition("\n")
-        words = set(re.findall(r"\b(MATCH|MINOR|MAJOR)\b", first.upper()))
+        words = grade_words(ans)
         if words or ans.startswith("(command failed"):
             break
     # conservative: if the model hedges between several grades, keep the most severe

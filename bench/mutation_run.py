@@ -76,7 +76,7 @@ def run_shard(k: int, ids: list[str], oma: Path, project: Path, timeout: int) ->
         m = muts.get(name)
         rows.append({"name": name, "original": m["theorem"] if m else name, "op": m["op"] if m else None,
                      "level": v.level, "flags": flags(r), "reasons": v.reasons[:4],
-                     "statement": r.get("statement", "")[:600]})
+                     "statement": r.get("statement", "")})
     print(f"shard {k}: {len(names)} statements, {len(muts)} mutants, {len(rows)} audited, "
           f"{time.monotonic() - t0:.0f}s", file=sys.stderr)
     return rows

@@ -1063,6 +1063,12 @@ and, as a check that ordinary claims are unaffected, on 100 of the OEIS ones
   "what is the count?"). The model now grades most of them MINOR, so not
   MATCH on flagged stays at 86% (was 92%).
 - OEIS moves within run-to-run noise.
+- The MathOverflow English is cut short ("…") in Left to Solve's dump for
+  111 of the 250 confirmed and 48 of the 250 flagged questions, and the
+  model sometimes objects to the cut itself. On the questions given in
+  full, confirmed MAJOR goes from 22 of 139 (16%) to 8 (6%), and flagged
+  MAJOR from 160 of 202 (79%) to 148 (73%). Most remaining false alarms
+  (18 of 26) are on cut questions.
 
 **Concrete-case probes (`--probe`), pilot.** Can Lean turn the model's
 reading into proofs and catch what the blind reading misses? Pilot on 100 of
@@ -1110,32 +1116,43 @@ not plausible-looking wrong ones.
 samples up to 15 survivors per operator and runs the blind reading and the
 comparison on each, with the problem's English (the OEIS entry or the
 MathOverflow question). Each mutant's unmutated original goes through the
-same pipeline as a control. Sonnet, 340 calls; the run stopped at the
+same pipeline as a control. Sonnet, about 350 calls; the run stopped at the
 account's usage limit 8 items short (5 numeral + 1, all 3 `∨`→`∧`). Output:
 `bench/heldout/mutants_llm.jsonl`.
 
+The mutation run had stored only the first 600 characters of each statement
+(now fixed in `mutation_run.py`). For 31 results the statement or its
+original was cut there, and in two of them the cut removed the mutation
+itself, so the model saw the same statement as the control. Those 31 are
+left out:
+
 | | n | MAJOR | Not MATCH |
 |---|---|---|---|
-| originals (control) | 68 | 6 (9%, 4–18%) | 16 (24%) |
-| all mutants | 102 | 65 (64%, 54–72%) | 76 (75%) |
+| originals (control) | 54 | 4 (7%, 3–18%) | 8 (15%) |
+| all mutants | 85 | 59 (69%, 59–78%) | 64 (75%) |
 | `∃`→`∀` | 15 | 15 | 15 |
-| `=`→`≠` | 15 | 14 | 14 |
-| numeral + 1 | 10 | 8 | 9 |
-| `∧`→`∨` | 15 | 9 | 13 |
-| drop a hypothesis | 15 | 8 | 8 |
-| `<`→`≤` | 15 | 8 | 9 |
-| `≤`→`<` | 15 | 3 | 8 |
+| `=`→`≠` | 12 | 11 | 11 |
+| numeral + 1 | 8 | 8 | 8 |
+| `∧`→`∨` | 10 | 7 | 9 |
+| drop a hypothesis | 13 | 7 | 7 |
+| `<`→`≤` | 13 | 8 | 8 |
+| `≤`→`<` | 12 | 3 | 6 |
 | `>`↔`≥` | 2 | 0 | 0 |
 
-- So the blind reading catches about two thirds of the injected bugs the
-  symbolic checks miss: 52 of 80 mutants of originals it graded MATCH.
-- It is weakest on boundary changes (`≤`→`<`: 3 of 15), where the English
-  is often loose about strictness too, and on dropped hypotheses (8 of 15),
+- On this sample, the blind reading flags 50 of the 74 mutants whose
+  original it graded MATCH.
+- The sample has the same size per operator, so the pooled 69% is not the
+  rate over all survivors: numeral + 1 is 793 of the 1,168 survivors but 8
+  of the 85 here. Weighting each operator by its share of survivors gives
+  91%, but that rests mostly on 8 of 8 numeral mutants (95% CI 68–100%).
+  Read it as: most survivors are numeral changes, which the model catches
+  well against OEIS English; the weaker operators are a minority.
+- It is weakest on boundary changes (`≤`→`<`: 3 of 12), where the English
+  is often loose about strictness too, and on dropped hypotheses (7 of 13),
   some of which are redundant.
-- As above, some mutants are faithful or equivalent statements, so the
-  true catch rate on real bugs is somewhat higher. These numbers are for
-  injected bugs; on human-flagged statements the figures are the ones in
-  the at-scale run.
+- Some mutants are faithful or equivalent statements, so the catch rate on
+  real bugs is somewhat higher. These numbers are for injected bugs; on
+  human-flagged statements the figures are the ones in the at-scale run.
 
 **Head-to-head with atp-checkers** (13 Lean-backed checks, same JSONL
 pipeline; `bench/atp_compare.py`). It runs in its own workspace (Lean
