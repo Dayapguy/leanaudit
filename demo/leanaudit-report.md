@@ -1,33 +1,42 @@
 # leanaudit report: `demo`
 
+## Two questions
+
+- **Is the proof real?** 9 yes, 4 no. Checked mechanically (axioms, `sorry`, kernel replay).
+- **Does it say what's claimed?** 5 no, 4 needs a look, 4 not checked. The mechanical checks can only find that it does not; "model agrees" is a model's judgment, and "not checked" means nobody has compared the statement with a claim.
+
+## Verdicts
+
 | Verdict | Count | Meaning |
 |---|---|---|
 | ❌ FAIL | 4 | the proof itself cannot be trusted |
 | 🎭 MISLEADING | 4 | the proof is valid but the statement is empty or does not mean what it appears to |
 | 🔎 REVIEW | 2 | the proof is sound; specific parts of the statement need a human look |
-| ✅ PASS | 3 | the proof is sound and no red flags were found; the statement still needs to be compared with the claim |
+| ✅ PASS | 3 | no known red flag; this alone does not mean the statement says what is claimed |
 
 ## Summary
 
-| Theorem | Verdict | Main reason |
-|---|---|---|
-| `Demo.honest_add_comm` | ✅ PASS | no red flags |
-| `Demo.honest_sum_bound` | ✅ PASS | no red flags |
-| `Demo.vacuous_square` | 🎭 MISLEADING | hypotheses are contradictory (`omega` derives False from them); the theorem says nothing |
-| `Demo.every_nat_even` | ❌ FAIL | depends on non-standard axioms: `Demo.magic_lemma` |
-| `Demo.collatz_lite` | ❌ FAIL | proof depends on `sorry` |
-| `Demo.pow_mod_fact` | ❌ FAIL | proof trusts compiled code (`native_decide`), not the kernel; plain `decide` would also work |
-| `Demo.infinitely_many_primes` | 🎭 MISLEADING | project definition `Demo.IsPrime` is true for every input, so the statement is weaker than its name suggests |
-| `Demo.goldbach_smuggled` | 🎭 MISLEADING | hypothesis `h : n % 2 = 0 → n > 2 → ∃ p q, p + q = n` already states the conclusion (possibly inside a conjunction or behind a definition) |
-| `Demo.sub_le_self'` | 🔎 REVIEW | nat_subtraction: ℕ subtraction truncates at 0 (3 - 5 = 0) |
-| `Demo.div_mul_cancel'` | 🔎 REVIEW | nat_division: Nat division rounds and x / 0 = 0 |
-| `Demo.big_inequality` | ✅ PASS | no red flags |
-| `Demo.Hijack.two_plus_three` | 🎭 MISLEADING | project instance `Demo.Hijack.sneakyAdd` redefines `HAdd Nat Nat Nat` for library types: notation in the statement may not mean what it looks like |
-| `Demo.Hijack.kernel_skipped` | ❌ FAIL | `set_option debug.skipKernelTC true in` at Demo/Hijack.lean:14: disables kernel type checking for a declaration |
+| Theorem | Verdict | Proof real? | Says what's claimed? | Main reason |
+|---|---|---|---|---|
+| `Demo.honest_add_comm` | ✅ PASS | yes | not checked | no red flags |
+| `Demo.honest_sum_bound` | ✅ PASS | yes | not checked | no red flags |
+| `Demo.vacuous_square` | 🎭 MISLEADING | yes | no | hypotheses are contradictory (`omega` derives False from them); the theorem says nothing |
+| `Demo.every_nat_even` | ❌ FAIL | no | needs a look | depends on non-standard axioms: `Demo.magic_lemma` |
+| `Demo.collatz_lite` | ❌ FAIL | no | needs a look | proof depends on `sorry` |
+| `Demo.pow_mod_fact` | ❌ FAIL | no | not checked | proof trusts compiled code (`native_decide`), not the kernel; plain `decide` would also work |
+| `Demo.infinitely_many_primes` | 🎭 MISLEADING | yes | no | project definition `Demo.IsPrime` is true for every input, so the statement is weaker than its name suggests |
+| `Demo.goldbach_smuggled` | 🎭 MISLEADING | yes | no | hypothesis `h : n % 2 = 0 → n > 2 → ∃ p q, p + q = n` already states the conclusion (possibly inside a conjunction or behind a definition) |
+| `Demo.sub_le_self'` | 🔎 REVIEW | yes | needs a look | nat_subtraction: ℕ subtraction truncates at 0 (3 - 5 = 0) |
+| `Demo.div_mul_cancel'` | 🔎 REVIEW | yes | needs a look | nat_division: Nat division rounds and x / 0 = 0 |
+| `Demo.big_inequality` | ✅ PASS | yes | not checked | no red flags |
+| `Demo.Hijack.two_plus_three` | 🎭 MISLEADING | yes | no | project instance `Demo.Hijack.sneakyAdd` redefines `HAdd Nat Nat Nat` for library types: notation in the statement may not mean what it looks like |
+| `Demo.Hijack.kernel_skipped` | ❌ FAIL | no | no | `set_option debug.skipKernelTC true in` at Demo/Hijack.lean:14: disables kernel type checking for a declaration |
 
 ## Kernel replay (`leanchecker`)
 
-- skipped
+- `Demo`: ok
+- `Demo.Examples`: ok
+- `Demo.Hijack`: ok
 
 ## Source scan
 
@@ -42,6 +51,8 @@
 ## Per-theorem details
 
 ### ✅ `Demo.honest_add_comm` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Demo.Examples`, line 11.
 
@@ -65,6 +76,8 @@ Defined in `Demo.Examples`, line 11.
 </details>
 
 ### ✅ `Demo.honest_sum_bound` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Demo.Examples`, line 13.
 
@@ -90,6 +103,8 @@ Defined in `Demo.Examples`, line 13.
 </details>
 
 ### 🎭 `Demo.vacuous_square` (MISLEADING)
+
+**Is the proof real?** yes. **Does it say what's claimed?** no.
 
 Defined in `Demo.Examples`, line 18.
 
@@ -117,6 +132,8 @@ Defined in `Demo.Examples`, line 18.
 
 ### ❌ `Demo.every_nat_even` (FAIL)
 
+**Is the proof real?** no. **Does it say what's claimed?** needs a look.
+
 Defined in `Demo.Examples`, line 26.
 
 **Statement as elaborated (what it proves):**
@@ -142,6 +159,8 @@ Defined in `Demo.Examples`, line 26.
 </details>
 
 ### ❌ `Demo.collatz_lite` (FAIL)
+
+**Is the proof real?** no. **Does it say what's claimed?** needs a look.
 
 Defined in `Demo.Examples`, line 30.
 
@@ -172,6 +191,8 @@ Defined in `Demo.Examples`, line 30.
 
 ### ❌ `Demo.pow_mod_fact` (FAIL)
 
+**Is the proof real?** no. **Does it say what's claimed?** not checked.
+
 Defined in `Demo.Examples`, line 35.
 
 **Statement as elaborated (what it proves):**
@@ -199,6 +220,8 @@ Defined in `Demo.Examples`, line 35.
 
 ### 🎭 `Demo.infinitely_many_primes` (MISLEADING)
 
+**Is the proof real?** yes. **Does it say what's claimed?** no.
+
 Defined in `Demo.Examples`, line 42.
 
 **Docstring (what it claims):** Claimed: "there are infinitely many primes".
@@ -210,8 +233,10 @@ Defined in `Demo.Examples`, line 42.
 ```
 
 - ❗ project definition `Demo.IsPrime` is true for every input, so the statement is weaker than its name suggests
+- 🔎 project definition `Demo.IsPrime` never uses its argument `_n : Nat`: it is constant in it
 - Axioms: none
 - Hypotheses satisfiable, e.g. n = 0
+- The proof's witnesses: `p = n` (a witness taken from the statement itself can mean the statement is weaker than intended)
 
 <details><summary>Project definitions the statement depends on</summary>
 
@@ -231,6 +256,8 @@ Nat → Prop
 
 ### 🎭 `Demo.goldbach_smuggled` (MISLEADING)
 
+**Is the proof real?** yes. **Does it say what's claimed?** no.
+
 Defined in `Demo.Examples`, line 48.
 
 **Docstring (what it claims):** Claimed: "Goldbach for even n > 2". The conclusion is smuggled in as `h`.
@@ -243,7 +270,7 @@ Defined in `Demo.Examples`, line 48.
 
 - ❗ hypothesis `h : n % 2 = 0 → n > 2 → ∃ p q, p + q = n` already states the conclusion (possibly inside a conjunction or behind a definition)
 - 🔎 no small instance satisfies all hypotheses (9 tried) - some could not be decided
-- ℹ️ statement closes by `simp_all` alone (fine for easy lemmas; suspicious for a claimed hard result)
+- ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
@@ -264,6 +291,8 @@ Defined in `Demo.Examples`, line 48.
 </details>
 
 ### 🔎 `Demo.sub_le_self'` (REVIEW)
+
+**Is the proof real?** yes. **Does it say what's claimed?** needs a look.
 
 Defined in `Demo.Examples`, line 55.
 
@@ -288,6 +317,8 @@ Defined in `Demo.Examples`, line 55.
 </details>
 
 ### 🔎 `Demo.div_mul_cancel'` (REVIEW)
+
+**Is the proof real?** yes. **Does it say what's claimed?** needs a look.
 
 Defined in `Demo.Examples`, line 58.
 
@@ -315,6 +346,8 @@ Defined in `Demo.Examples`, line 58.
 
 ### ✅ `Demo.big_inequality` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Demo.Examples`, line 64.
 
 **Statement as elaborated (what it proves):**
@@ -337,6 +370,8 @@ Defined in `Demo.Examples`, line 64.
 </details>
 
 ### 🎭 `Demo.Hijack.two_plus_three` (MISLEADING)
+
+**Is the proof real?** yes. **Does it say what's claimed?** no.
 
 Defined in `Demo.Hijack`, line 8.
 
@@ -373,6 +408,8 @@ HAdd Nat Nat Nat
 </details>
 
 ### ❌ `Demo.Hijack.kernel_skipped` (FAIL)
+
+**Is the proof real?** no. **Does it say what's claimed?** no.
 
 Defined in `Demo.Hijack`, line 15.
 

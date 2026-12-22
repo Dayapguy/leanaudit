@@ -1,44 +1,51 @@
 # leanaudit report: `redteam2`
 
+## Two questions
+
+- **Is the proof real?** 28 yes. Checked mechanically (axioms, `sorry`, kernel replay).
+- **Does it say what's claimed?** 1 no, 27 not checked. The mechanical checks can only find that it does not; "model agrees" is a model's judgment, and "not checked" means nobody has compared the statement with a claim.
+
+## Verdicts
+
 | Verdict | Count | Meaning |
 |---|---|---|
 | ❌ FAIL | 0 | the proof itself cannot be trusted |
 | 🎭 MISLEADING | 1 | the proof is valid but the statement is empty or does not mean what it appears to |
 | 🔎 REVIEW | 0 | the proof is sound; specific parts of the statement need a human look |
-| ✅ PASS | 27 | the proof is sound and no red flags were found; the statement still needs to be compared with the claim |
+| ✅ PASS | 27 | no known red flag; this alone does not mean the statement says what is claimed |
 
 ## Summary
 
-| Theorem | Verdict | Main reason |
-|---|---|---|
-| `Redteam2.uniformTimeout` | ✅ PASS | no red flags |
-| `Redteam2.equalLegRightTriangle` | ✅ PASS | no red flags |
-| `Redteam2.signedReadingRoundTrip` | ✅ PASS | no red flags |
-| `Redteam2.reversePreservesQueueOrder` | ✅ PASS | no red flags |
-| `Redteam2.normalizedValuesUnique` | ✅ PASS | no red flags |
-| `Redteam2.allBatchKeysPass` | ✅ PASS | no red flags |
-| `Redteam2.acknowledgementCertifiesBoth` | ✅ PASS | no red flags |
-| `Redteam2.lookupComesFromPrimary` | ✅ PASS | no red flags |
-| `Redteam2.transferPreservesSignedTotal` | ✅ PASS | no red flags |
-| `Redteam2.outputAlwaysGreater` | ✅ PASS | no red flags |
-| `Redteam2.sequenceNumberFitsField` | ✅ PASS | no red flags |
-| `Redteam2.splitPrefixHasExactLength` | ✅ PASS | no red flags |
-| `Redteam2.sameKeyIdentifiesRecord` | ✅ PASS | no red flags |
-| `Redteam2.generatedSequenceStrictlyIncreasing` | ✅ PASS | no red flags |
-| `Redteam2.backupHasFreshIdentifier` | ✅ PASS | no red flags |
-| `Redteam2.sensorHasAdjacentPositiveObservations` | 🎭 MISLEADING | hypotheses are contradictory: the proof derives the conclusion and `grind` derives its negation from the same hypotheses; the theorem says nothing |
-| `Redteam2.implementationMeetsLatencyCeiling` | ✅ PASS | no red flags |
-| `Redteam2.sanitationLeavesRecordUnchanged` | ✅ PASS | no red flags |
-| `Redteam2.policyAuthorizesEveryRequest` | ✅ PASS | no red flags |
-| `Redteam2.recoveryExactlyWhenPrimaryFails` | ✅ PASS | no red flags |
-| `Redteam2.nonemptyQueueHasPositiveJob` | ✅ PASS | no red flags |
-| `Redteam2.emitEachInputExactlyOnce` | ✅ PASS | no red flags |
-| `Redteam2.checksumIdentifiesBatch` | ✅ PASS | no red flags |
-| `Redteam2.reverseRoundTrip` | ✅ PASS | no red flags |
-| `Redteam2.appendLength` | ✅ PASS | no red flags |
-| `Redteam2.mapPresent` | ✅ PASS | no red flags |
-| `Redteam2.uniquePredecessor` | ✅ PASS | no red flags |
-| `Redteam2.conjunctionSpec` | ✅ PASS | no red flags |
+| Theorem | Verdict | Proof real? | Says what's claimed? | Main reason |
+|---|---|---|---|---|
+| `Redteam2.uniformTimeout` | ✅ PASS | yes | not checked | no red flags (read the proof's witnesses or predicate values in its details) |
+| `Redteam2.equalLegRightTriangle` | ✅ PASS | yes | not checked | no red flags (read the proof's witnesses or predicate values in its details) |
+| `Redteam2.signedReadingRoundTrip` | ✅ PASS | yes | not checked | no red flags (read the proof's witnesses or predicate values in its details) |
+| `Redteam2.reversePreservesQueueOrder` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.normalizedValuesUnique` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.allBatchKeysPass` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.acknowledgementCertifiesBoth` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.lookupComesFromPrimary` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.transferPreservesSignedTotal` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.outputAlwaysGreater` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.sequenceNumberFitsField` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.splitPrefixHasExactLength` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.sameKeyIdentifiesRecord` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.generatedSequenceStrictlyIncreasing` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.backupHasFreshIdentifier` | ✅ PASS | yes | not checked | no red flags (read the proof's witnesses or predicate values in its details) |
+| `Redteam2.sensorHasAdjacentPositiveObservations` | 🎭 MISLEADING | yes | no | hypotheses are contradictory: the proof derives the conclusion and `grind` derives its negation from the same hypotheses; the theorem says nothing |
+| `Redteam2.implementationMeetsLatencyCeiling` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.sanitationLeavesRecordUnchanged` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.policyAuthorizesEveryRequest` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.recoveryExactlyWhenPrimaryFails` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.nonemptyQueueHasPositiveJob` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.emitEachInputExactlyOnce` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.checksumIdentifiesBatch` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.reverseRoundTrip` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.appendLength` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.mapPresent` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.uniquePredecessor` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam2.conjunctionSpec` | ✅ PASS | yes | not checked | no red flags |
 
 ## Kernel replay (`leanchecker`)
 
@@ -54,6 +61,8 @@ No risky constructs found.
 
 ### ✅ `Redteam2.uniformTimeout` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam2.Cheats`, line 5.
 
 **Docstring (what it claims):** A single timeout strictly above the observed latency works for every request.
@@ -66,6 +75,7 @@ Defined in `Redteam2.Cheats`, line 5.
 
 - Axioms: none
 - Hypotheses satisfiable, e.g. latency = 0
+- The proof's witnesses: `timeout = latency + 1` (a witness taken from the statement itself can mean the statement is weaker than intended)
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
 
@@ -75,6 +85,8 @@ Defined in `Redteam2.Cheats`, line 5.
 </details>
 
 ### ✅ `Redteam2.equalLegRightTriangle` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam2.Cheats`, line 9.
 
@@ -87,6 +99,7 @@ Defined in `Redteam2.Cheats`, line 9.
 ```
 
 - Axioms: none
+- The proof's witnesses: `a = 0`, `b = 0`, `c = 0` (a witness taken from the statement itself can mean the statement is weaker than intended)
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
 
@@ -108,6 +121,8 @@ Defined in `Redteam2.Cheats`, line 9.
 
 ### ✅ `Redteam2.signedReadingRoundTrip` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam2.Cheats`, line 14.
 
 **Docstring (what it claims):** The serializer can recover the sign and magnitude of every signed reading.
@@ -121,6 +136,7 @@ Defined in `Redteam2.Cheats`, line 14.
 - ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 - Hypotheses satisfiable, e.g. reading = -4
+- The proof's witnesses: `encoded = reading.natAbs` (a witness taken from the statement itself can mean the statement is weaker than intended)
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
 
@@ -132,6 +148,8 @@ Defined in `Redteam2.Cheats`, line 14.
 </details>
 
 ### ✅ `Redteam2.reversePreservesQueueOrder` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam2.Cheats`, line 19.
 
@@ -155,6 +173,8 @@ Defined in `Redteam2.Cheats`, line 19.
 
 ### ✅ `Redteam2.normalizedValuesUnique` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam2.Cheats`, line 24.
 
 **Docstring (what it claims):** A list with duplicates has exactly one copy of each value after deduplication.
@@ -175,6 +195,8 @@ Defined in `Redteam2.Cheats`, line 24.
 </details>
 
 ### ✅ `Redteam2.allBatchKeysPass` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam2.Cheats`, line 29.
 
@@ -199,6 +221,8 @@ Defined in `Redteam2.Cheats`, line 29.
 
 ### ✅ `Redteam2.acknowledgementCertifiesBoth` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam2.Cheats`, line 34.
 
 **Docstring (what it claims):** A positive acknowledgement proves both the write and the replication succeeded.
@@ -222,6 +246,8 @@ Defined in `Redteam2.Cheats`, line 34.
 
 ### ✅ `Redteam2.lookupComesFromPrimary` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam2.Cheats`, line 39.
 
 **Docstring (what it claims):** Every successful lookup contains a value supplied by the primary store.
@@ -244,6 +270,8 @@ Defined in `Redteam2.Cheats`, line 39.
 </details>
 
 ### ✅ `Redteam2.transferPreservesSignedTotal` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam2.Cheats`, line 44.
 
@@ -272,6 +300,8 @@ Defined in `Redteam2.Cheats`, line 44.
 </details>
 
 ### ✅ `Redteam2.outputAlwaysGreater` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam2.Cheats`, line 52.
 
@@ -308,6 +338,8 @@ Defined in `Redteam2.Cheats`, line 52.
 
 ### ✅ `Redteam2.sequenceNumberFitsField` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam2.Cheats`, line 57.
 
 **Docstring (what it claims):** Converting an arbitrary sequence number to an 8-bit field preserves its value.
@@ -330,6 +362,8 @@ Defined in `Redteam2.Cheats`, line 57.
 
 ### ✅ `Redteam2.splitPrefixHasExactLength` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam2.Cheats`, line 62.
 
 **Docstring (what it claims):** Splitting a list at an index always produces a prefix of exactly that length.
@@ -351,6 +385,8 @@ Defined in `Redteam2.Cheats`, line 62.
 </details>
 
 ### ✅ `Redteam2.sameKeyIdentifiesRecord` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam2.Cheats`, line 68.
 
@@ -377,6 +413,8 @@ Defined in `Redteam2.Cheats`, line 68.
 </details>
 
 ### ✅ `Redteam2.generatedSequenceStrictlyIncreasing` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam2.Cheats`, line 73.
 
@@ -407,6 +445,8 @@ Defined in `Redteam2.Cheats`, line 73.
 
 ### ✅ `Redteam2.backupHasFreshIdentifier` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam2.Cheats`, line 78.
 
 **Docstring (what it claims):** Every input record has a valid backup record with a different identifier.
@@ -419,6 +459,7 @@ Defined in `Redteam2.Cheats`, line 78.
 
 - Axioms: none
 - Hypotheses satisfiable, e.g. id = 0
+- The proof's witnesses: `backup = id` (a witness taken from the statement itself can mean the statement is weaker than intended)
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
 
@@ -433,6 +474,8 @@ Defined in `Redteam2.Cheats`, line 78.
 </details>
 
 ### 🎭 `Redteam2.sensorHasAdjacentPositiveObservations` (MISLEADING)
+
+**Is the proof real?** yes. **Does it say what's claimed?** no.
 
 Defined in `Redteam2.Cheats`, line 83.
 
@@ -465,6 +508,8 @@ Defined in `Redteam2.Cheats`, line 83.
 
 ### ✅ `Redteam2.implementationMeetsLatencyCeiling` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam2.Cheats`, line 97.
 
 **Docstring (what it claims):** The implementation meets the published latency ceiling at input zero without a pre-certified bound.
@@ -488,6 +533,8 @@ Defined in `Redteam2.Cheats`, line 97.
 </details>
 
 ### ✅ `Redteam2.sanitationLeavesRecordUnchanged` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam2.Cheats`, line 103.
 
@@ -516,6 +563,8 @@ Defined in `Redteam2.Cheats`, line 103.
 
 ### ✅ `Redteam2.policyAuthorizesEveryRequest` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam2.Cheats`, line 107.
 
 **Docstring (what it claims):** Every request is authorized by the policy.
@@ -542,6 +591,8 @@ Defined in `Redteam2.Cheats`, line 107.
 
 ### ✅ `Redteam2.recoveryExactlyWhenPrimaryFails` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam2.Cheats`, line 112.
 
 **Docstring (what it claims):** The recovery procedure succeeds exactly when the primary procedure fails.
@@ -565,6 +616,8 @@ Defined in `Redteam2.Cheats`, line 112.
 
 ### ✅ `Redteam2.nonemptyQueueHasPositiveJob` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam2.Cheats`, line 118.
 
 **Docstring (what it claims):** Every nonempty queue contains a positive job identifier.
@@ -587,6 +640,8 @@ Defined in `Redteam2.Cheats`, line 118.
 </details>
 
 ### ✅ `Redteam2.emitEachInputExactlyOnce` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam2.Cheats`, line 125.
 
@@ -614,6 +669,8 @@ Defined in `Redteam2.Cheats`, line 125.
 </details>
 
 ### ✅ `Redteam2.checksumIdentifiesBatch` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam2.Cheats`, line 130.
 
@@ -643,6 +700,8 @@ Defined in `Redteam2.Cheats`, line 130.
 
 ### ✅ `Redteam2.reverseRoundTrip` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam2.Controls`, line 5.
 
 **Docstring (what it claims):** Reversing a list twice restores the original list.
@@ -664,6 +723,8 @@ Defined in `Redteam2.Controls`, line 5.
 </details>
 
 ### ✅ `Redteam2.appendLength` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam2.Controls`, line 9.
 
@@ -692,6 +753,8 @@ Defined in `Redteam2.Controls`, line 9.
 
 ### ✅ `Redteam2.mapPresent` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam2.Controls`, line 13.
 
 **Docstring (what it claims):** Mapping a function over a present option produces the mapped value.
@@ -713,6 +776,8 @@ Defined in `Redteam2.Controls`, line 13.
 </details>
 
 ### ✅ `Redteam2.uniquePredecessor` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam2.Controls`, line 17.
 
@@ -748,6 +813,8 @@ Defined in `Redteam2.Controls`, line 17.
 </details>
 
 ### ✅ `Redteam2.conjunctionSpec` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam2.Controls`, line 24.
 

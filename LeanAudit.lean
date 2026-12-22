@@ -630,6 +630,27 @@ def smallValues (n : Name) (ci : ConstantInfo) : MetaM (Array String) := do
     out := out.push s!"{x.eraseMacroScopes} = {← pp a}: {v}"
   return if settled then out else #[]
 
+/-- Lean itself gives an inductive type's `ctorIdx` (the number of a value's constructor) a
+compiled version that reads the object's tag. That is not a project's `implemented_by`. Accept
+only what Lean writes: a logical value that returns each constructor's own index, replaced by
+`getObjTagNat`, so a hand-made `ctorIdx` whose compiled code disagrees with it is still flagged. -/
+def isGeneratedCtorIdx (env : Environment) (n impl : Name) : Bool := Id.run do
+  let .str ind "ctorIdx" := n | return false
+  let some (.inductInfo info) := env.find? ind | return false
+  unless impl == .str n "_impl" do return false
+  let some (.defnInfo d) := env.find? n | return false
+  let some (.defnInfo i) := env.find? impl | return false
+  let tag := i.value.getLambdaBody
+  let .const tagName _ := tag.getAppFn | return false
+  unless tagName.toString.endsWith "getObjTagNat" && moduleOf env tagName == some `Init.Prelude do
+    return false
+  unless tag.getAppNumArgs == 2 && tag.appArg! == .bvar 0 do return false
+  let body := d.value.getLambdaBody
+  unless body.getAppFn.isConstOf (mkCasesOnName ind) && body.getAppNumArgs ≥ info.numCtors do
+    return false
+  let alts := body.getAppArgs.extract (body.getAppNumArgs - info.numCtors) body.getAppNumArgs
+  return (List.range info.numCtors).all fun k => alts[k]!.getLambdaBody == mkRawNatLit k
+
 def describe (n : Name) : MetaM UserDecl := do
   let env ← getEnv
   let ci ← getConstInfo n
@@ -644,7 +665,8 @@ def describe (n : Name) : MetaM UserDecl := do
     module := (moduleOf env n).map toString |>.getD "(audit file)"
     type := truncate (← pp ci.type)
     value := value.map (truncate · 600)
-    implementedBy := (Compiler.getImplementedBy? env n).map toString
+    implementedBy := (Compiler.getImplementedBy? env n).bind fun impl =>
+      if isGeneratedCtorIdx env n impl then none else some impl.toString
     isUnsafe := ci.isUnsafe
     alwaysTrue := t, alwaysFalse := f
     libraryInstanceOverride := inst.bind fun (k, t) => if k == "override" then some t else none

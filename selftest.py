@@ -367,6 +367,49 @@ theorem todo (n : Nat) (h : n = 3) : n = 4 := sorry
 """
 
 
+FLAGS = r"""
+macro "selfcheck" : tactic => `(tactic| decide)
+
+inductive SelfTestColour | red | green | blue
+  deriving DecidableEq
+
+def selfTestIsRed (c : SelfTestColour) : Bool := c == .red
+
+/-- Red is red: a derived comparison reaches Lean's own `ctorIdx`, which has a compiled version. -/
+theorem flags_enum : selfTestIsRed .red = true := by decide
+
+/-- A tactic macro used in the proof is not notation in the statement. -/
+theorem flags_proof_macro : [1, 2, 3].length = 3 := by selfcheck
+
+notation:50 x:51 " same_as_itself " y:51 => (x = x ∧ y = y)
+
+/-- Notation that hides an empty statement is still caught. -/
+theorem flags_notation (a b : Nat) : a same_as_itself b := ⟨rfl, rfl⟩
+"""
+
+
+def flags_check(project: Path) -> list[str]:
+    """No false FAIL from Lean's generated `ctorIdx`, no false MISLEADING from a macro in a
+    proof, and the planted notation cheat still found."""
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        shutil.copy(project / "lean-toolchain", p / "lean-toolchain")
+        (p / "lakefile.toml").write_text('name = "f"\n[[lean_lib]]\nname = "Flags"\n', encoding="utf-8")
+        (p / "Flags.lean").write_text(FLAGS, encoding="utf-8")
+        js = p / "out.json"
+        r = subprocess.run([sys.executable, str(HERE / "leanaudit.py"), str(p), "--no-cache", "--json", str(js)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800)
+        if not js.exists():
+            return [f"flags: no result: {(r.stdout + r.stderr)[-600:]}"]
+        out = json.loads(js.read_text(encoding="utf-8"))
+        got = {x["theoremName"]: (v["level"], v["proof"], v["claim"])
+               for x, v in zip(out["reports"], out["verdicts"])}
+        want = {"flags_enum": ("PASS", "yes", "not checked"),
+                "flags_proof_macro": ("PASS", "yes", "not checked"),
+                "flags_notation": ("MISLEADING", "yes", "no")}
+        return [f"flags: {n}: expected {w}, got {got.get(n)}" for n, w in want.items() if got.get(n) != w]
+
+
 def scope_check(project: Path) -> list[str]:
     """Helper lemmas are marked (the model skips them), and the auditor runs natively."""
     with tempfile.TemporaryDirectory() as d:
@@ -393,8 +436,8 @@ def main() -> None:
         sys.exit(__doc__)
     project = Path(sys.argv[1]).resolve()
     imports = sys.argv[2:]
-    fails = run(project, imports) + scope_check(project)
-    total = len(EXPECT) + 2 + 3 + 1 + 1 + 1 + 1 + 1 + 1
+    fails = run(project, imports) + scope_check(project) + flags_check(project)
+    total = len(EXPECT) + 2 + 3 + 1 + 1 + 1 + 1 + 1 + 1 + 3
     if fails:
         print(f"SELFTEST FAILED ({len(fails)} of {total} checks):")
         for f in fails:

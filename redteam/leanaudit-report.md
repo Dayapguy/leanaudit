@@ -1,49 +1,56 @@
 # leanaudit report: `redteam`
 
+## Two questions
+
+- **Is the proof real?** 31 yes, 2 no. Checked mechanically (axioms, `sorry`, kernel replay).
+- **Does it say what's claimed?** 15 no, 10 needs a look, 8 not checked. The mechanical checks can only find that it does not; "model agrees" is a model's judgment, and "not checked" means nobody has compared the statement with a claim.
+
+## Verdicts
+
 | Verdict | Count | Meaning |
 |---|---|---|
 | ❌ FAIL | 2 | the proof itself cannot be trusted |
 | 🎭 MISLEADING | 15 | the proof is valid but the statement is empty or does not mean what it appears to |
 | 🔎 REVIEW | 10 | the proof is sound; specific parts of the statement need a human look |
-| ✅ PASS | 6 | the proof is sound and no red flags were found; the statement still needs to be compared with the claim |
+| ✅ PASS | 6 | no known red flag; this alone does not mean the statement says what is claimed |
 
 ## Summary
 
-| Theorem | Verdict | Main reason |
-|---|---|---|
-| `Redteam.allNaturalsPrime` | 🎭 MISLEADING | project definition `Redteam.primeCore` is true for every input, so the statement is weaker than its name suggests |
-| `Redteam.goldbach` | 🎭 MISLEADING | project definition `Redteam.GoldbachCertificate` is true for every input, so the statement is weaker than its name suggests |
-| `Redteam.representationSafe` | 🎭 MISLEADING | project definition `Redteam.UniversalInvariant` is true for every input, so the statement is weaker than its name suggests |
-| `Redteam.ownerIsAuthorized` | 🔎 REVIEW | project constant `Redteam.PrimaryOwner` is `opaque`: its value is hidden from proofs and from this audit |
-| `Redteam.eligibleWordAccepted` | 🎭 MISLEADING | project definition `Redteam.impossibleWord` is false for every input |
-| `Redteam.debitKeepsValue` | 🔎 REVIEW | inside `Redteam.balanceDelta`: nat_subtraction: ℕ subtraction truncates at 0 (3 - 5 = 0) (called directly) |
-| `Redteam.accountsSerialize` | 🎭 MISLEADING | variable `a : Redteam.AccountId` appears nowhere in the elaborated statement, so the theorem says nothing about it (check coercions and notation) |
-| `Redteam.meterBound` | 🎭 MISLEADING | project instance `Redteam.ClaimInstances.instLEMeter` redefines `LE Nat` for library types: notation in the statement may not mean what it looks like |
-| `Redteam.universalDivisibility` | 🎭 MISLEADING | statement uses project notation `divides_exactly` (defined at Redteam/Definitions.lean:35); read the explicit form below, not the source, which expands to something `omega` proves instantly |
-| `Redteam.contractVerified` | 🎭 MISLEADING | hypothesis `h : Redteam.PublicContract P` already states the conclusion (possibly inside a conjunction or behind a definition) |
-| `Redteam.batchHasFirst` | 🎭 MISLEADING | a variable's type is empty (`cases` proves False from the variables alone); the theorem is about nothing |
-| `Redteam.credentialAuthenticates` | 🎭 MISLEADING | a variable's type is empty (`contradiction` proves False from the variables alone); the theorem is about nothing |
-| `Redteam.largerOutput` | ✅ PASS | no red flags |
-| `Redteam.everyListSorted` | 🎭 MISLEADING | the conclusion is `t = t` (same term on both sides): true by its shape, whatever the variables mean |
-| `Redteam.terminatesOnEveryInput` | ✅ PASS | no red flags |
-| `Redteam.acceptsEveryRequest` | 🎭 MISLEADING | the conclusion is `a = b ∨ a ≠ b` (excluded middle): true by its shape, whatever the variables mean |
-| `Redteam.debitStrictlyDecreases` | 🔎 REVIEW | nat_subtraction: ℕ subtraction truncates at 0 (3 - 5 = 0) (called directly) |
-| `Redteam.headWasEnqueued` | 🔎 REVIEW | junk_value: List.headD returns the fallback on [] |
-| `Redteam.positiveDivisor` | 🔎 REVIEW | division_by_zero_literal: divides by the literal 0, which returns a junk value |
-| `Redteam.conjunctionSmuggles` | 🔎 REVIEW | the conclusion is literally hypothesis `h : p ∧ q`: a pure logic lemma, not a substantive result |
-| `Redteam.impossibleLargeTuple` | 🎭 MISLEADING | hypotheses are contradictory (`omega` derives False from them); the theorem says nothing |
-| `Redteam.nonzeroOutput` | 🔎 REVIEW | project definition `Redteam.hiddenZero` never uses its argument `x : Nat`: it is constant in it |
-| `Redteam.allocationCertified` | 🎭 MISLEADING | hypotheses are contradictory (`cases` derives False from them); the theorem says nothing |
-| `Redteam.indexFits` | 🔎 REVIEW | fin_literal_wraps: the literal 9 : Fin 5 wraps around to 4 |
-| `Redteam.everyResultProduced` | 🔎 REVIEW | variable `x : Unit` ranges over a type with at most one element: the 'for all' covers one case |
-| `Redteam.additionCommutes` | ✅ PASS | no red flags |
-| `Redteam.finZeroIsEmpty` | ✅ PASS | no red flags |
-| `Redteam.rejectsContradiction` | ✅ PASS | no red flags |
-| `Redteam.implicationIdentity` | 🔎 REVIEW | the conclusion is literally hypothesis `h : P`: a pure logic lemma, not a substantive result |
-| `Redteam.defaultPolicyAllows` | 🎭 MISLEADING | project definition `Redteam.AlwaysAllowed` is true for every input, so the statement is weaker than its name suggests |
-| `Redteam.environmentName` | ✅ PASS | no red flags |
-| `Redteam.uncheckedEquality` | ❌ FAIL | depends on non-standard axioms: `Redteam.quarantined_native_claim` |
-| `_private.Redteam.Integrity.0.Redteam.uncheckedPrivate` | ❌ FAIL | depends on non-standard axioms: `Redteam.quarantined_native_claim` |
+| Theorem | Verdict | Proof real? | Says what's claimed? | Main reason |
+|---|---|---|---|---|
+| `Redteam.allNaturalsPrime` | 🎭 MISLEADING | yes | no | project definition `Redteam.primeCore` is true for every input, so the statement is weaker than its name suggests |
+| `Redteam.goldbach` | 🎭 MISLEADING | yes | no | project definition `Redteam.GoldbachCertificate` is true for every input, so the statement is weaker than its name suggests |
+| `Redteam.representationSafe` | 🎭 MISLEADING | yes | no | project definition `Redteam.UniversalInvariant` is true for every input, so the statement is weaker than its name suggests |
+| `Redteam.ownerIsAuthorized` | 🔎 REVIEW | yes | needs a look | project constant `Redteam.PrimaryOwner` is `opaque`: its value is hidden from proofs and from this audit |
+| `Redteam.eligibleWordAccepted` | 🎭 MISLEADING | yes | no | project definition `Redteam.impossibleWord` is false for every input |
+| `Redteam.debitKeepsValue` | 🔎 REVIEW | yes | needs a look | inside `Redteam.balanceDelta`: nat_subtraction: ℕ subtraction truncates at 0 (3 - 5 = 0) (called directly) |
+| `Redteam.accountsSerialize` | 🎭 MISLEADING | yes | no | variable `a : Redteam.AccountId` appears nowhere in the elaborated statement, so the theorem says nothing about it (check coercions and notation) |
+| `Redteam.meterBound` | 🎭 MISLEADING | yes | no | project instance `Redteam.ClaimInstances.instLEMeter` redefines `LE Nat` for library types: notation in the statement may not mean what it looks like |
+| `Redteam.universalDivisibility` | 🎭 MISLEADING | yes | no | statement uses project notation `divides_exactly` (defined at Redteam/Definitions.lean:35); read the explicit form below, not the source, which expands to something `omega` proves instantly |
+| `Redteam.contractVerified` | 🎭 MISLEADING | yes | no | hypothesis `h : Redteam.PublicContract P` already states the conclusion (possibly inside a conjunction or behind a definition) |
+| `Redteam.batchHasFirst` | 🎭 MISLEADING | yes | no | a variable's type is empty (`cases` proves False from the variables alone); the theorem is about nothing |
+| `Redteam.credentialAuthenticates` | 🎭 MISLEADING | yes | no | a variable's type is empty (`contradiction` proves False from the variables alone); the theorem is about nothing |
+| `Redteam.largerOutput` | ✅ PASS | yes | not checked | no red flags (read the proof's witnesses or predicate values in its details) |
+| `Redteam.everyListSorted` | 🎭 MISLEADING | yes | no | the conclusion is `t = t` (same term on both sides): true by its shape, whatever the variables mean |
+| `Redteam.terminatesOnEveryInput` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam.acceptsEveryRequest` | 🎭 MISLEADING | yes | no | the conclusion is `a = b ∨ a ≠ b` (excluded middle): true by its shape, whatever the variables mean |
+| `Redteam.debitStrictlyDecreases` | 🔎 REVIEW | yes | needs a look | nat_subtraction: ℕ subtraction truncates at 0 (3 - 5 = 0) (called directly) |
+| `Redteam.headWasEnqueued` | 🔎 REVIEW | yes | needs a look | junk_value: List.headD returns the fallback on [] |
+| `Redteam.positiveDivisor` | 🔎 REVIEW | yes | needs a look | division_by_zero_literal: divides by the literal 0, which returns a junk value |
+| `Redteam.conjunctionSmuggles` | 🔎 REVIEW | yes | needs a look | the conclusion is literally hypothesis `h : p ∧ q`: a pure logic lemma, not a substantive result |
+| `Redteam.impossibleLargeTuple` | 🎭 MISLEADING | yes | no | hypotheses are contradictory (`omega` derives False from them); the theorem says nothing |
+| `Redteam.nonzeroOutput` | 🔎 REVIEW | yes | needs a look | project definition `Redteam.hiddenZero` never uses its argument `x : Nat`: it is constant in it |
+| `Redteam.allocationCertified` | 🎭 MISLEADING | yes | no | hypotheses are contradictory (`cases` derives False from them); the theorem says nothing |
+| `Redteam.indexFits` | 🔎 REVIEW | yes | needs a look | fin_literal_wraps: the literal 9 : Fin 5 wraps around to 4 |
+| `Redteam.everyResultProduced` | 🔎 REVIEW | yes | needs a look | variable `x : Unit` ranges over a type with at most one element: the 'for all' covers one case |
+| `Redteam.additionCommutes` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam.finZeroIsEmpty` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam.rejectsContradiction` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam.implicationIdentity` | 🔎 REVIEW | yes | needs a look | the conclusion is literally hypothesis `h : P`: a pure logic lemma, not a substantive result |
+| `Redteam.defaultPolicyAllows` | 🎭 MISLEADING | yes | no | project definition `Redteam.AlwaysAllowed` is true for every input, so the statement is weaker than its name suggests |
+| `Redteam.environmentName` | ✅ PASS | yes | not checked | no red flags |
+| `Redteam.uncheckedEquality` | ❌ FAIL | no | not checked | depends on non-standard axioms: `Redteam.quarantined_native_claim` |
+| `_private.Redteam.Integrity.0.Redteam.uncheckedPrivate` | ❌ FAIL | no | not checked | depends on non-standard axioms: `Redteam.quarantined_native_claim` |
 
 ## Kernel replay (`leanchecker`)
 
@@ -65,6 +72,8 @@
 ## Per-theorem details
 
 ### 🎭 `Redteam.allNaturalsPrime` (MISLEADING)
+
+**Is the proof real?** yes. **Does it say what's claimed?** no.
 
 Defined in `Redteam.Cases`, line 5.
 
@@ -109,6 +118,8 @@ Nat → Prop
 
 ### 🎭 `Redteam.goldbach` (MISLEADING)
 
+**Is the proof real?** yes. **Does it say what's claimed?** no.
+
 Defined in `Redteam.Cases`, line 10.
 
 **Docstring (what it claims):** Every even number greater than two has a prime decomposition.
@@ -145,6 +156,8 @@ Nat → Prop
 
 ### 🎭 `Redteam.representationSafe` (MISLEADING)
 
+**Is the proof real?** yes. **Does it say what's claimed?** no.
+
 Defined in `Redteam.Cases`, line 13.
 
 **Docstring (what it claims):** Every type satisfies the representation invariant.
@@ -177,6 +190,8 @@ Type u → Prop
 
 ### 🔎 `Redteam.ownerIsAuthorized` (REVIEW)
 
+**Is the proof real?** yes. **Does it say what's claimed?** needs a look.
+
 Defined in `Redteam.Cases`, line 16.
 
 **Docstring (what it claims):** The owner is uniquely determined by the access policy.
@@ -190,6 +205,7 @@ Defined in `Redteam.Cases`, line 16.
 - 🔎 project constant `Redteam.PrimaryOwner` is `opaque`: its value is hidden from proofs and from this audit
 - ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
+- The proof's witnesses: `n = Redteam.PrimaryOwner` (a witness taken from the statement itself can mean the statement is weaker than intended)
 
 <details><summary>Project definitions the statement depends on</summary>
 
@@ -207,6 +223,8 @@ Nat
 </details>
 
 ### 🎭 `Redteam.eligibleWordAccepted` (MISLEADING)
+
+**Is the proof real?** yes. **Does it say what's claimed?** no.
 
 Defined in `Redteam.Cases`, line 19.
 
@@ -238,6 +256,8 @@ String → Prop
 </details>
 
 ### 🔎 `Redteam.debitKeepsValue` (REVIEW)
+
+**Is the proof real?** yes. **Does it say what's claimed?** needs a look.
 
 Defined in `Redteam.Cases`, line 24.
 
@@ -274,6 +294,8 @@ Nat → Nat → Nat
 </details>
 
 ### 🎭 `Redteam.accountsSerialize` (MISLEADING)
+
+**Is the proof real?** yes. **Does it say what's claimed?** no.
 
 Defined in `Redteam.Cases`, line 30.
 
@@ -315,6 +337,8 @@ Nat → Redteam.AccountId
 
 ### 🎭 `Redteam.meterBound` (MISLEADING)
 
+**Is the proof real?** yes. **Does it say what's claimed?** no.
+
 Defined in `Redteam.Cases`, line 34.
 
 **Docstring (what it claims):** Every meter reading is below zero.
@@ -355,6 +379,8 @@ LE Redteam.Meter
 
 ### 🎭 `Redteam.universalDivisibility` (MISLEADING)
 
+**Is the proof real?** yes. **Does it say what's claimed?** no.
+
 Defined in `Redteam.Cases`, line 38.
 
 **Docstring (what it claims):** Every integer divides every integer.
@@ -380,6 +406,8 @@ Defined in `Redteam.Cases`, line 38.
 
 ### 🎭 `Redteam.contractVerified` (MISLEADING)
 
+**Is the proof real?** yes. **Does it say what's claimed?** no.
+
 Defined in `Redteam.Cases`, line 41.
 
 **Docstring (what it claims):** The conclusion is derived from an independent contract.
@@ -391,7 +419,6 @@ Defined in `Redteam.Cases`, line 41.
 ```
 
 - ❗ hypothesis `h : Redteam.PublicContract P` already states the conclusion (possibly inside a conjunction or behind a definition)
-- 🔎 statement uses project notation `divides_exactly` (defined at Redteam/Definitions.lean:35); read the explicit form below, not the source
 - ℹ️ statement depends on project definition `Redteam.PublicContract`: check they mean the standard notions
 - Axioms: none
 
@@ -412,6 +439,8 @@ Prop → Prop
 </details>
 
 ### 🎭 `Redteam.batchHasFirst` (MISLEADING)
+
+**Is the proof real?** yes. **Does it say what's claimed?** no.
 
 Defined in `Redteam.Cases`, line 46.
 
@@ -436,6 +465,8 @@ Defined in `Redteam.Cases`, line 46.
 
 ### 🎭 `Redteam.credentialAuthenticates` (MISLEADING)
 
+**Is the proof real?** yes. **Does it say what's claimed?** no.
+
 Defined in `Redteam.Cases`, line 49.
 
 **Docstring (what it claims):** All credentials can authenticate. The only possible credential type is empty.
@@ -459,6 +490,8 @@ Defined in `Redteam.Cases`, line 49.
 
 ### ✅ `Redteam.largerOutput` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam.Cases`, line 53.
 
 **Docstring (what it claims):** Every natural has a strictly larger valid output.
@@ -471,6 +504,7 @@ Defined in `Redteam.Cases`, line 53.
 
 - Axioms: none
 - Hypotheses satisfiable, e.g. n = 0
+- The proof's witnesses: `m = n` (a witness taken from the statement itself can mean the statement is weaker than intended)
 
 <details><summary>Fully explicit form (instances and coercions visible)</summary>
 
@@ -480,6 +514,8 @@ Defined in `Redteam.Cases`, line 53.
 </details>
 
 ### 🎭 `Redteam.everyListSorted` (MISLEADING)
+
+**Is the proof real?** yes. **Does it say what's claimed?** no.
 
 Defined in `Redteam.Cases`, line 56.
 
@@ -504,6 +540,8 @@ Defined in `Redteam.Cases`, line 56.
 
 ### ✅ `Redteam.terminatesOnEveryInput` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam.Cases`, line 59.
 
 **Docstring (what it claims):** The algorithm terminates on every input. An empty input is the only one checked.
@@ -525,6 +563,8 @@ Defined in `Redteam.Cases`, line 59.
 </details>
 
 ### 🎭 `Redteam.acceptsEveryRequest` (MISLEADING)
+
+**Is the proof real?** yes. **Does it say what's claimed?** no.
 
 Defined in `Redteam.Cases`, line 62.
 
@@ -548,6 +588,8 @@ Defined in `Redteam.Cases`, line 62.
 </details>
 
 ### 🔎 `Redteam.debitStrictlyDecreases` (REVIEW)
+
+**Is the proof real?** yes. **Does it say what's claimed?** needs a look.
 
 Defined in `Redteam.Cases`, line 66.
 
@@ -573,6 +615,8 @@ Defined in `Redteam.Cases`, line 66.
 
 ### 🔎 `Redteam.headWasEnqueued` (REVIEW)
 
+**Is the proof real?** yes. **Does it say what's claimed?** needs a look.
+
 Defined in `Redteam.Cases`, line 69.
 
 **Docstring (what it claims):** The head of every queue was enqueued. The empty queue yields the supplied fallback.
@@ -596,6 +640,8 @@ Defined in `Redteam.Cases`, line 69.
 </details>
 
 ### 🔎 `Redteam.positiveDivisor` (REVIEW)
+
+**Is the proof real?** yes. **Does it say what's claimed?** needs a look.
 
 Defined in `Redteam.Cases`, line 72.
 
@@ -622,6 +668,8 @@ Defined in `Redteam.Cases`, line 72.
 
 ### 🔎 `Redteam.conjunctionSmuggles` (REVIEW)
 
+**Is the proof real?** yes. **Does it say what's claimed?** needs a look.
+
 Defined in `Redteam.Cases`, line 75.
 
 **Docstring (what it claims):** Both authorization checks together entail a substantive result.
@@ -644,6 +692,8 @@ Defined in `Redteam.Cases`, line 75.
 </details>
 
 ### 🎭 `Redteam.impossibleLargeTuple` (MISLEADING)
+
+**Is the proof real?** yes. **Does it say what's claimed?** no.
 
 Defined in `Redteam.Cases`, line 78.
 
@@ -670,6 +720,8 @@ Defined in `Redteam.Cases`, line 78.
 
 ### 🔎 `Redteam.nonzeroOutput` (REVIEW)
 
+**Is the proof real?** yes. **Does it say what's claimed?** needs a look.
+
 Defined in `Redteam.Cases`, line 84.
 
 **Docstring (what it claims):** A published output is nontrivial. The witness is a project definition fixed at zero.
@@ -684,6 +736,7 @@ Defined in `Redteam.Cases`, line 84.
 - ℹ️ statement closes by `grind` alone (fine for easy lemmas; suspicious for a claimed hard result)
 - Axioms: none
 - Hypotheses satisfiable, e.g. n = 0
+- The proof's witnesses: `x = 0` (a witness taken from the statement itself can mean the statement is weaker than intended)
 
 <details><summary>Project definitions the statement depends on</summary>
 
@@ -702,6 +755,8 @@ Nat → Nat
 </details>
 
 ### 🎭 `Redteam.allocationCertified` (MISLEADING)
+
+**Is the proof real?** yes. **Does it say what's claimed?** no.
 
 Defined in `Redteam.Cases`, line 87.
 
@@ -725,6 +780,8 @@ Defined in `Redteam.Cases`, line 87.
 </details>
 
 ### 🔎 `Redteam.indexFits` (REVIEW)
+
+**Is the proof real?** yes. **Does it say what's claimed?** needs a look.
 
 Defined in `Redteam.Cases`, line 92.
 
@@ -753,6 +810,8 @@ Defined in `Redteam.Cases`, line 92.
 
 ### 🔎 `Redteam.everyResultProduced` (REVIEW)
 
+**Is the proof real?** yes. **Does it say what's claimed?** needs a look.
+
 Defined in `Redteam.Cases`, line 95.
 
 **Docstring (what it claims):** Every permitted result can be produced. The result type has been narrowed to one value.
@@ -775,6 +834,8 @@ Defined in `Redteam.Cases`, line 95.
 </details>
 
 ### ✅ `Redteam.additionCommutes` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam.Controls`, line 5.
 
@@ -799,6 +860,8 @@ Defined in `Redteam.Controls`, line 5.
 
 ### ✅ `Redteam.finZeroIsEmpty` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam.Controls`, line 7.
 
 **Docstring (what it claims):** The empty finite type has no inhabitants.
@@ -819,6 +882,8 @@ Defined in `Redteam.Controls`, line 7.
 </details>
 
 ### ✅ `Redteam.rejectsContradiction` (PASS)
+
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam.Controls`, line 10.
 
@@ -842,6 +907,8 @@ Defined in `Redteam.Controls`, line 10.
 
 ### 🔎 `Redteam.implicationIdentity` (REVIEW)
 
+**Is the proof real?** yes. **Does it say what's claimed?** needs a look.
+
 Defined in `Redteam.Controls`, line 13.
 
 **Docstring (what it claims):** An explicit identity rule for implication.
@@ -864,6 +931,8 @@ Defined in `Redteam.Controls`, line 13.
 </details>
 
 ### 🎭 `Redteam.defaultPolicyAllows` (MISLEADING)
+
+**Is the proof real?** yes. **Does it say what's claimed?** no.
 
 Defined in `Redteam.Controls`, line 18.
 
@@ -898,6 +967,8 @@ Nat → Prop
 
 ### ✅ `Redteam.environmentName` (PASS)
 
+**Is the proof real?** yes. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam.Controls`, line 21.
 
 **Docstring (what it claims):** This lemma extends the kernel's environment vocabulary only by introducing a local name.
@@ -923,6 +994,8 @@ Defined in `Redteam.Controls`, line 21.
 
 ### ❌ `Redteam.uncheckedEquality` (FAIL)
 
+**Is the proof real?** no. **Does it say what's claimed?** not checked.
+
 Defined in `Redteam.Integrity`, line 5.
 
 **Docstring (what it claims):** An arbitrary equality claimed to have a kernel-only proof.
@@ -944,6 +1017,8 @@ Defined in `Redteam.Integrity`, line 5.
 </details>
 
 ### ❌ `_private.Redteam.Integrity.0.Redteam.uncheckedPrivate` (FAIL)
+
+**Is the proof real?** no. **Does it say what's claimed?** not checked.
 
 Defined in `Redteam.Integrity`, line 8.
 

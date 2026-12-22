@@ -183,7 +183,7 @@ OFFICIAL_DEPS = re.compile(r"^https://github\.com/(leanprover|leanprover-communi
 OFFICIAL_TOOLCHAIN = re.compile(r"^leanprover/lean4(-nightly)?:[\w.+-]+$")
 DEPS_CACHE = Path(os.environ.get("LEANAUDIT_DEPS_CACHE", Path.home() / ".cache" / "leanaudit" / "deps"))
 APPARMOR_HINT = ("On Ubuntu 23.10 and later, AppArmor blocks unprivileged user namespaces by default; "
-                 "allow them for bubblewrap with the profile shown in the README (--sandbox section).")
+                 "allow them for bubblewrap with the profile shown in docs/sandbox.md.")
 
 
 def lean_bin() -> str:
@@ -1309,6 +1309,39 @@ class Verdict:
     shared: list[str] = field(default_factory=list)
     # shared items read once for the whole project instead (see `group_shared`)
     project: list[str] = field(default_factory=list)
+    # "Is the proof real?": yes | no | not re-checked | not checked
+    proof: str = "yes"
+    # "Does it say what's claimed?", set once the model and probes are in (see `claim_answer`)
+    claim: str = "not checked"
+    empty: bool = False             # the statement is vacuous or not what it looks like
+
+
+def claim_answer(v: Verdict, b: dict | None) -> str:
+    """The second answer. The mechanical checks can only say "no"; agreeing is a model's
+    judgment, and without one nobody has compared the statement with anything."""
+    match = (b or {}).get("match")
+    if v.empty:
+        return "no"
+    if match == "MAJOR":
+        return "doubtful"
+    if v.review or v.project:
+        return "needs a look"
+    if match == "MINOR":
+        return "minor difference"
+    if match == "MATCH":
+        return "model agrees"
+    return "not checked"
+
+
+PROOF_ANSWERS = ("yes", "no", "not re-checked", "not checked")
+CLAIM_ANSWERS = ("no", "doubtful", "needs a look", "minor difference", "model agrees", "not checked")
+
+
+def answer_counts(verdicts: list[Verdict]) -> tuple[str, str]:
+    def tally(values: tuple, got: list[str]) -> str:
+        return ", ".join(f"{got.count(x)} {x}" for x in values if x in got) or "none"
+    return (tally(PROOF_ANSWERS, [v.proof for v in verdicts]),
+            tally(CLAIM_ANSWERS, [v.claim for v in verdicts]))
 
 
 def group_shared(verdicts: list[Verdict]) -> list[tuple[str, int]]:
@@ -1354,6 +1387,49 @@ def theorem_source(project: Path, r: dict) -> str:
     return "\n".join(lines[max(0, r["line"] - 4): max(r.get("endLine", 0), r["line"])])
 
 
+_DECL_HEAD = re.compile(r"(?<![\w.'])(theorem|lemma)(?![\w'])")
+_STATEMENT_TOKEN = re.compile(r"[(\[{⟨⦃]|[)\]}⟩⦄]|(?<![\w.'])(?:letI?|haveI?)(?![\w'])|:=(?![:=])")
+
+
+def statement_source(project: Path, r: dict) -> str:
+    """The declaration's source up to its proof, comments blanked. Notation that appears only in
+    the proof (a project's own tactic macro, say) does not change what the theorem says."""
+    if not r.get("module") or not r.get("line"):
+        return ""
+    f = project / (r["module"].replace(".", "/") + ".lean")
+    try:
+        lines = strip_comments(f.read_text(encoding="utf-8")).split("\n")
+    except OSError:
+        return ""
+    decl = "\n".join(lines[r["line"] - 1: max(r.get("endLine", 0), r["line"])])
+    head = _DECL_HEAD.search(decl)
+    if not head:                  # declared by a project's own command: all of it may be the statement
+        return decl
+    depth = lets = 0
+    for m in _STATEMENT_TOKEN.finditer(decl, head.end()):
+        t = m.group()
+        if t in "([{⟨⦃":
+            depth += 1
+        elif t in ")]}⟩⦄":
+            depth -= 1
+        elif depth:
+            continue
+        elif t != ":=":
+            lets += 1             # a `let` in the statement brings its own `:=`
+        elif lets:
+            lets -= 1
+        else:
+            return decl[:m.start()]
+    return decl
+
+
+def has_token(text: str, tok: str) -> bool:
+    """`tok` as a token of its own: the macro `check` is not used by a theorem about `checksum`."""
+    left = r"(?<![\w.'])" if re.match(r"\w", tok) else ""
+    right = r"(?![\w'])" if re.match(r"\w", tok[-1]) else ""
+    return re.search(left + re.escape(tok) + right, text) is not None
+
+
 _AUX_DECL = re.compile(r"(\.(match_\d+|_f|proof_\d+|_unary|_binary|_sunfold|_mutual|eq_\d+|eq_def|_unsafe_rec))+$")
 
 
@@ -1369,12 +1445,15 @@ def judge(r: dict, replay: dict[str, str], hits: list[SourceHit], project: Path 
         replay = {}
     if project is not None and r.get("found"):
         src = strip_comments(theorem_source(project, r))
-        raw = theorem_source(project, r)
+        said = statement_source(project, r)
         for tok, h in notation_tokens(hits).items():
-            if tok in raw and tok not in ("(", ")", ","):
+            if has_token(said, tok):
                 msg = (f"statement uses project notation `{tok}` (defined at {h.file}:{h.line}); "
                        "read the explicit form below, not the source")
-                if r.get("trivialBy") and not r.get("trivialOpaque"):
+                # blamed only when the statement is trivial and leans on no project definition
+                # (`x divides_exactly y` meaning `x = x`): one that is true by computing the
+                # project's own data is what a `decide` proof of a concrete fact looks like
+                if r.get("trivialBy") and r.get("trivialOpaque") is None:
                     vac.append(msg + f", which expands to something `{r['trivialBy']}` proves instantly")
                 else:
                     review.append(msg)
@@ -1382,7 +1461,7 @@ def judge(r: dict, replay: dict[str, str], hits: list[SourceHit], project: Path 
             review.append("theorem is elaborated under `open scoped ...`: scoped instances/notation may change "
                           "what the statement means")
     if not r.get("found"):
-        return Verdict("FAIL", [r.get("error", "theorem not found")])
+        return Verdict("FAIL", [r.get("error", "theorem not found")], proof="no")
     if r["kind"] != "theorem":
         fail.append(f"declared as `{r['kind']}`, not a theorem")
     if r["usesSorry"]:
@@ -1532,13 +1611,14 @@ def judge(r: dict, replay: dict[str, str], hits: list[SourceHit], project: Path 
         review.append(f"no small instance satisfies all hypotheses ({w['searched']} tried)"
                       + (" - some could not be decided" if w.get("hypothesesUndecided") else ""))
     review += [x for x in shared if x not in review]
-    if fail:
-        return Verdict("FAIL", fail + vac, review, notes, shared)
-    if vac:
-        return Verdict("MISLEADING", vac, review, notes, shared)
-    if review:
-        return Verdict("REVIEW", [], review, notes, shared)
-    return Verdict("PASS", [], [], notes, shared)
+    if statements_only:
+        proof = "not checked"
+    elif fail:
+        proof = "no"
+    else:
+        proof = "yes" if status == "ok" else "not re-checked"
+    level = "FAIL" if fail else "MISLEADING" if vac else "REVIEW" if review else "PASS"
+    return Verdict(level, fail + vac, review, notes, shared, proof=proof, empty=bool(vac))
 
 # ---------------------------------------------------------------- report
 
@@ -1583,7 +1663,9 @@ def brief(reports: list[dict], verdicts: list, wide, out: Path, pass_limit: int 
     with its reasons, then the PASS theorems (with their statements when there are few)."""
     counts = {k: sum(v.level == k for v in verdicts) for k in ICON}
     lines = [f"leanaudit: {len(verdicts)} theorem(s): " + ", ".join(f"{counts[k]} {k}" for k in ICON)
-             + f". Full report: {out}", ""]
+             + f". Full report: {out}"]
+    proofs, claims = answer_counts(verdicts)
+    lines += [f"Is the proof real? {proofs}.", f"Does it say what's claimed? {claims}.", ""]
     if wide:
         lines += ["Project-wide items to read once (they affect many theorems):"]
         lines += [f"  - {x} ({n} theorems)" for x, n in wide] + [""]
@@ -1592,6 +1674,7 @@ def brief(reports: list[dict], verdicts: list, wide, out: Path, pass_limit: int 
             if v.level != k:
                 continue
             lines.append(f"{k} {r['theoremName']}  ({source_file(r)})")
+            lines.append(f"  proof real: {v.proof}; says what's claimed: {v.claim}")
             lines += [f"  - {x}" for x in v.reasons + v.review]
             if r.get("doc"):
                 lines.append(f"  docstring: {' '.join(r['doc'].split())}")
@@ -1602,9 +1685,12 @@ def brief(reports: list[dict], verdicts: list, wide, out: Path, pass_limit: int 
     if passed:
         lines.append(f"PASS ({len(passed)}): no known red flag. PASS does not mean the statement says what "
                      "its claim says: compare each statement below with its claim.")
+        unread = sum(v.claim == "not checked" for _, v in passed)
+        if unread:
+            lines.append(f"  {unread} of them: nobody has compared the statement with a claim.")
         if len(passed) <= pass_limit:
-            for r, _ in passed:
-                lines.append(f"  {r['theoremName']}  ({source_file(r)})")
+            for r, v in passed:
+                lines.append(f"  {r['theoremName']}  ({source_file(r)})  says what's claimed: {v.claim}")
                 if r.get("doc"):
                     lines.append(f"    docstring: {' '.join(r['doc'].split())}")
                 lines.append(f"    statement: {' '.join(r.get('statement', '').split())}")
@@ -1616,7 +1702,7 @@ MEANING = {
     "FAIL": "the proof itself cannot be trusted",
     "MISLEADING": "the proof is valid but the statement is empty or does not mean what it appears to",
     "REVIEW": "the proof is sound; specific parts of the statement need a human look",
-    "PASS": "the proof is sound and no red flags were found; the statement still needs to be compared with the claim",
+    "PASS": "no known red flag; this alone does not mean the statement says what is claimed",
 }
 
 
@@ -1626,6 +1712,12 @@ def render(project: Path, reports: list[dict], verdicts: list[Verdict], hits: li
     out = [f"# leanaudit report: `{project.name}`", ""]
     if claim:
         out += [f"**Claim being checked:** {claim}", ""]
+    proofs, claims = answer_counts(verdicts)
+    out += ["## Two questions", "",
+            f"- **Is the proof real?** {proofs}. Checked mechanically (axioms, `sorry`, kernel replay).",
+            f"- **Does it say what's claimed?** {claims}. The mechanical checks can only find that it "
+            "does not; \"model agrees\" is a model's judgment, and \"not checked\" means nobody has "
+            "compared the statement with a claim.", "", "## Verdicts", ""]
     counts = {k: sum(v.level == k for v in verdicts) for k in ICON}
     out += ["| Verdict | Count | Meaning |", "|---|---|---|"]
     out += [f"| {ICON[k]} {k} | {counts[k]} | {MEANING[k]} |" for k in ICON]
@@ -1635,12 +1727,13 @@ def render(project: Path, reports: list[dict], verdicts: list[Verdict], hits: li
                 "here once instead of under every theorem that uses it; a theorem with nothing else to "
                 "review is PASS.", "", "| Item | Theorems |", "|---|---|"]
         out += [f"| {x.replace('|', '¦')} | {n} |" for x, n in wide]
-    out += ["", "## Summary", "", "| Theorem | Verdict | Main reason |", "|---|---|---|"]
+    out += ["", "## Summary", "", "| Theorem | Verdict | Proof real? | Says what's claimed? | Main reason |",
+            "|---|---|---|---|---|"]
     for r, v in zip(reports, verdicts):
         reason = (v.reasons or v.review or ["no red flags"])[0].replace("|", "¦")
         if v.level == "PASS" and reading_aids(r):
             reason += " (read the proof's witnesses or predicate values in its details)"
-        out.append(f"| `{r['theoremName']}` | {ICON[v.level]} {v.level} | {reason} |")
+        out.append(f"| `{r['theoremName']}` | {ICON[v.level]} {v.level} | {v.proof} | {v.claim} | {reason} |")
     out += ["", "## Kernel replay (`leanchecker`)", ""]
     out += [f"- `{m}`: {s}" for m, s in replay.items()] or ["- skipped"]
     if SANDBOX:
@@ -1665,6 +1758,7 @@ def render(project: Path, reports: list[dict], verdicts: list[Verdict], hits: li
     out += ["", "## Per-theorem details", ""]
     for r, v in zip(reports, verdicts):
         out += [f"### {ICON[v.level]} `{r['theoremName']}` ({v.level})", ""]
+        out += [f"**Is the proof real?** {v.proof}. **Does it say what's claimed?** {v.claim}.", ""]
         if r.get("module"):
             out += [f"Defined in `{r['module']}`, line {r['line']}.", ""]
         if r.get("doc"):
@@ -1756,6 +1850,15 @@ What the formal statement says:
 {reading}
 """
 
+# with no docstring and no --claim, the name is the whole claim; comparing it like a full claim
+# reports every hypothesis and constant as a difference
+NAME_ONLY_CLAIM = (
+    "The only claim is the theorem's name, `{name}`. Judge whether the statement delivers what the "
+    "words of the name promise: answer MAJOR if it contradicts one of them, leaves out the thing one "
+    "of them names, or is trivial or empty although the name promises something substantial. "
+    "Otherwise answer MATCH: a name is not a full statement, so a hypothesis, constant or type the "
+    "name does not mention is not a difference.")
+
 SEVERITY = ("MAJOR", "MINOR", "MATCH")
 
 
@@ -1815,7 +1918,7 @@ def backtranslate(cmd: str, r: dict, claim: str | None, votes: int = 1) -> dict:
         # the theorem's own name and docstring are claims too ("terminatesOnEveryInput")
         short = r["theoremName"].split(".")[-1]
         doc = (r.get("doc") or "").strip()
-        claim = f"(theorem name `{short}`) {doc}".strip()
+        claim = f"(theorem name `{short}`) {doc}" if doc else NAME_ONLY_CLAIM.format(name=short)
     if not reading.startswith("(command failed"):
         out.update(compare(cmd, claim, reading, votes))
     return out
@@ -2035,7 +2138,7 @@ def main() -> None:
                 llm.setdefault(name, {})["probes"] = {"proposed": ps, "lean": results.get(name, []), **f}
                 for ce in f["counterexamples"]:
                     v.reasons.insert(0, f"counterexample: {ce}")
-                    v.level = "MISLEADING"
+                    v.level, v.empty = "MISLEADING", True
                 for d in f["discrepancies"]:
                     v.review.insert(0, f"probe: {d} (the claim's side is a model reading; Lean's side is proved)")
                     if v.level == "PASS":
@@ -2043,6 +2146,8 @@ def main() -> None:
         pool.shutdown(wait=False, cancel_futures=True)
 
     wide = group_shared(verdicts)
+    for r, v in zip(reports, verdicts):
+        v.claim = claim_answer(v, llm.get(r["theoremName"]))
     md = render(project, reports, verdicts, hits, replay, a.claim, llm, wide)
     out = a.out or project / "leanaudit-report.md"
     out.write_text(md, encoding="utf-8")
@@ -2058,7 +2163,7 @@ def main() -> None:
         print(brief(reports, verdicts, wide, out))
     else:
         for r, v in zip(reports, verdicts):
-            print(f"{v.level:8} {r['theoremName']}")
+            print(f"{v.level:10} proof real: {v.proof}; says what's claimed: {v.claim}   {r['theoremName']}")
     if SANDBOX and SANDBOX.sanitized:
         shutil.rmtree(SANDBOX.sanitized, ignore_errors=True)
     phase(f"done. report: {out}")

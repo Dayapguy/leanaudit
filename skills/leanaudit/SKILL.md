@@ -6,9 +6,11 @@ description: Check that Lean 4 theorems genuinely prove what they claim, before 
 # leanaudit
 
 leanaudit audits a Lean 4 project theorem by theorem. It answers two questions:
-is the proof genuine, and does the statement show any known sign of saying less
-than it appears to? It does not decide whether a statement matches its English
-claim. That comparison is still your job, and the brief output is laid out to
+**is the proof real**, and **does the statement say what's claimed**? The first
+it checks mechanically. For the second it can only answer "no", "needs a look"
+or, with `--llm-cmd`, a model's judgment; "not checked" means nobody has
+compared the statement with a claim. It does not decide whether a statement
+matches its English claim. That comparison is still your job, and the brief output is laid out to
 make it quick.
 
 ## Run it
