@@ -416,7 +416,11 @@ SANDBOX: Sandbox | None = None
 
 
 def lean_argv(project: Path, args: list[str], env: dict | None, code: bool = False) -> list[str]:
-    """`lake env lean ARGS`, or with --sandbox the sandboxed toolchain `lean` (see `Sandbox.lean`)."""
+    """`lake env lean ARGS`, or with --sandbox the sandboxed toolchain `lean` (see `Sandbox.lean`).
+    When `env` points at a natively compiled auditor (see `precompiled_core`), it is loaded."""
+    for d in (env or {}).get("LEAN_PATH", "").split(os.pathsep):
+        if d and (Path(d) / CORE_LIB).exists():
+            args = [f"--plugin={Path(d) / CORE_LIB}", *args]
     if SANDBOX is None:
         return [lake(), "env", "lean", *args]
     return SANDBOX.lean(args, env, code)
@@ -464,12 +468,16 @@ def precompiled_core(project: Path, core: str) -> Path | None:
     """Directory holding `LeanAuditCore.olean`, the auditor compiled once per auditor version and
     toolchain, or None if it can't be built (then the source is included inline). Compiling the
     auditor's source takes about 4 s in every Lean process; importing the compiled module is
-    nearly free. Set LEANAUDIT_NO_PRECOMPILE=1 to always compile inline."""
+    nearly free. Set LEANAUDIT_NO_PRECOMPILE=1 to always compile inline.
+
+    The module is also compiled to a native library where possible. Lean runs imported code in
+    its IR interpreter otherwise, which on large projects took three quarters of the audit's CPU
+    (mostly the statement cache key)."""
     if os.environ.get("LEANAUDIT_NO_PRECOMPILE"):
         return None
     tc = project / "lean-toolchain"
     salt = tc.read_text(encoding="utf-8").strip() if tc.exists() else ""
-    d = CORE_CACHE / hashlib.sha256(f"{salt}\0{core}".encode("utf-8")).hexdigest()[:16]
+    d = CORE_CACHE / hashlib.sha256(f"native\0{salt}\0{core}".encode("utf-8")).hexdigest()[:16]
     if (d / "LeanAuditCore.olean").exists():
         return d
     CORE_CACHE.mkdir(parents=True, exist_ok=True)
@@ -477,9 +485,11 @@ def precompiled_core(project: Path, core: str) -> Path | None:
     try:
         (tmp / "LeanAuditCore.lean").write_text("import Lean\n" + core, encoding="utf-8")
         # the auditor imports only Lean: the bare toolchain compiles it, no project code runs
-        p = run([lean_bin(), f"--root={tmp}", "-o", str(tmp / "LeanAuditCore.olean"),
+        lean = lean_bin()
+        p = run([lean, f"--root={tmp}", "-o", str(tmp / "LeanAuditCore.olean"), "-c", str(tmp / "LeanAuditCore.c"),
                  str(tmp / "LeanAuditCore.lean")], project, 900)
         if p.returncode == 0 and (tmp / "LeanAuditCore.olean").exists():
+            native_core(project, lean, tmp)
             try:
                 os.replace(tmp, d)          # atomic; another process may have won the race
             except OSError:
@@ -488,6 +498,33 @@ def precompiled_core(project: Path, core: str) -> Path | None:
         pass
     shutil.rmtree(tmp, ignore_errors=True)
     return d if (d / "LeanAuditCore.olean").exists() else None
+
+
+CORE_LIB = "LeanAuditCore" + {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
+
+
+def native_core(project: Path, lean: str, d: Path) -> None:
+    """Compile `d`'s LeanAuditCore.c into the plugin CORE_LIB. On any failure there is no
+    library and the auditor runs interpreted, with the same results."""
+    leanc = str(Path(lean).with_name("leanc.exe" if os.name == "nt" else "leanc"))
+    obj, lib = d / "LeanAuditCore.o", d / CORE_LIB
+    try:
+        # LEAN_EXPORTING: without it the linker keeps none of the code
+        flags = ["-O3", "-DNDEBUG", "-DLEAN_EXPORTING"] + ([] if os.name == "nt" else ["-fPIC"])
+        if run([leanc, "-c", *flags, "-o", str(obj), str(d / "LeanAuditCore.c")], project, 900).returncode:
+            return
+        if run([leanc, "-shared", "-o", str(lib), str(obj)], project, 900).returncode:
+            return
+        check = d / "Check.lean"
+        check.write_text("import LeanAuditCore\n", encoding="utf-8")
+        p = run([lean, f"--plugin={lib}", str(check)], project, 300,
+                env={**os.environ, "LEAN_PATH": str(d)})
+        if p.returncode:
+            lib.unlink(missing_ok=True)
+    except (OSError, subprocess.TimeoutExpired):
+        lib.unlink(missing_ok=True)
+    finally:
+        obj.unlink(missing_ok=True)
 
 
 def core_header(project: Path, imports: list[str], core: str, env: dict) -> str:
@@ -586,7 +623,8 @@ def random_pass(project: Path, prefix: str, names: list[str], timeout: int, tag:
 
 # fields Lean recomputes on a cache hit; everything else comes from the cached report
 FRESH_FIELDS = ("theoremName", "found", "module", "line", "endLine", "kind", "axioms",
-                "nonstandardAxioms", "usesSorry", "usesNativeDecide", "isUnsafe", "doc", "cacheKey")
+                "nonstandardAxioms", "usesSorry", "usesNativeDecide", "isUnsafe", "doc", "cacheKey",
+                "usedInProject")
 
 
 RESULT_CACHE = Path(os.environ.get("LEANAUDIT_RESULT_CACHE", Path.home() / ".cache" / "leanaudit" / "results"))
@@ -1827,6 +1865,9 @@ def main() -> None:
     ap.add_argument("--votes", type=int, default=1,
                     help="independent claim comparisons per theorem, median grade (default 1; on the "
                          "benchmark 3 votes changed no conclusion)")
+    ap.add_argument("--llm-all", action="store_true",
+                    help="with --llm-cmd: the model also reads helper lemmas (by default only theorems "
+                         "that no other project declaration uses, or the ones you name)")
     ap.add_argument("--probe", action="store_true",
                     help="with --llm-cmd: the model picks concrete test points from the claim and Lean "
                          "evaluates the formal statement there")
@@ -1930,6 +1971,9 @@ def main() -> None:
         name = r["theoremName"]
         if not pool or name in jobs or not r.get("found"):
             return
+        # a helper lemma's statement is not what anyone claims to have proved
+        if r.get("usedInProject") and not a.llm_all:
+            return
         if judge(r, {}, hits, project, a.statements_only).level not in ("PASS", "REVIEW"):
             return
         jobs[name] = (pool.submit(backtranslate, a.llm_cmd, r, a.claim, a.votes),
@@ -1962,7 +2006,12 @@ def main() -> None:
         todo = [(r, v) for r, v in zip(reports, verdicts) if v.level in ("PASS", "REVIEW") and r.get("found")]
         for r, _ in todo:
             start_llm(r)
-        phase(f"waiting for the model on {len(todo)} theorem(s) ...")
+        if not a.llm_all:
+            for r, v in todo:
+                if r.get("usedInProject"):
+                    v.notes.append("not read by the model: a helper lemma that other declarations use "
+                                   "(`--llm-all` reads it)")
+        phase(f"waiting for the model on {sum(r['theoremName'] in jobs for r, _ in todo)} theorem(s) ...")
         current[0] = "model calls"
         for r, v in todo:
             name = r["theoremName"]

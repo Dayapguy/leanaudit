@@ -795,6 +795,9 @@ structure Report where
   proof builds the existential directly. A witness taken from the statement itself is a
   sign that the statement is weaker than intended. -/
   proofWitnesses : Array String := #[]
+  /-- Some other project declaration uses this theorem (a helper lemma). Set only by
+  `#leanaudit_root`; a theorem named on the command line is never counted as one. -/
+  usedInProject : Bool := false
   /-- Set when the audit itself failed (e.g. an internal error in a worker task). -/
   error : Option String := none
   deriving ToJson
@@ -1055,7 +1058,7 @@ def isCachedKey (key : String) : IO Bool := do
   unless ← System.FilePath.pathExists path do return false
   return (← IO.FS.lines path).any (· == key)
 
-def auditTerm (n : Name) : TermElabM Report := do
+def auditTerm (n : Name) (helper : Bool := false) : TermElabM Report := do
   let env ← getEnv
   let some ci := env.find? n | return { theoremName := n.toString, found := false }
   let axs ← collectAxioms n
@@ -1074,7 +1077,8 @@ def auditTerm (n : Name) : TermElabM Report := do
     usesNativeDecide := axs.any isNativeAxiom
     isUnsafe := ci.isUnsafe
     doc, cacheKey := key
-    proofWitnesses := ← proofWitnesses ci }
+    proofWitnesses := ← proofWitnesses ci
+    usedInProject := helper }
   if key != "" && (← isCachedKey key) then return { base with cached := true }
   withBudget do
     let ty := ci.type
@@ -1213,8 +1217,8 @@ def streamReport (r : Report) : IO Unit := do
   catch _ => pure ()
 
 /-- Audit several theorems at once, in parallel. -/
-def auditMany (names : Array Name) : CommandElabM (Array Report) := liftTermElabM do
-  parallelMap names (fun n => do let r ← auditTerm n; streamReport r; pure r)
+def auditMany (names : Array Name) (used : NameSet := {}) : CommandElabM (Array Report) := liftTermElabM do
+  parallelMap names (fun n => do let r ← auditTerm n (used.contains n); streamReport r; pure r)
     fun n e => { theoremName := n.toString, found := false, error := some e }
 
 syntax (name := leanauditCmd) "#leanaudit " ident : command
@@ -1337,7 +1341,7 @@ def usedByProject (env : Environment) : NameSet := Id.run do
   -- `#leanaudit_root R main`: only theorems no other project declaration uses
   let mainOnly := !stx[2].isNone
   let env ← getEnv
-  let used := if mainOnly then usedByProject env else {}
+  let used := usedByProject env
   let mut found : Array (String × Nat × Name) := #[]
   -- Walk only the project's own modules (header.moduleNames / moduleData exist in
   -- every recent Lean; the internal constant-map API does not stay stable).
@@ -1365,7 +1369,7 @@ def usedByProject (env : Environment) : NameSet := Id.run do
       if mainOnly && used.contains n then continue
       found := found.push (m.toString, ranges.range.pos.line, n)
   let sorted := found.qsort fun (m₁, l₁, _) (m₂, l₂, _) => m₁ < m₂ || (m₁ == m₂ && l₁ < l₂)
-  for r in ← auditMany (sorted.map (·.2.2)) do
+  for r in ← auditMany (sorted.map (·.2.2)) used do
     IO.println s!"LEANAUDIT_JSON {(toJson r).compress}"
 
 /-! ### Concrete-case probes

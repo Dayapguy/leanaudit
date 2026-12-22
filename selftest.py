@@ -361,13 +361,40 @@ def replay_check(project: Path) -> list[str]:
     return []
 
 
+SCOPE = """theorem helper (n : Nat) : n + 0 = n := Nat.add_zero n
+theorem top (n : Nat) : n + 0 + 0 = n := (helper (n + 0)).trans (helper n)
+theorem todo (n : Nat) (h : n = 3) : n = 4 := sorry
+"""
+
+
+def scope_check(project: Path) -> list[str]:
+    """Helper lemmas are marked (the model skips them), and the auditor runs natively."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        shutil.copy(project / "lean-toolchain", tmp / "lean-toolchain")
+        (tmp / "lakefile.toml").write_text('name = "S"\ndefaultTargets = ["S"]\n\n[[lean_lib]]\nname = "S"\n')
+        (tmp / "S.lean").write_text(SCOPE)
+        b = leanaudit.run([leanaudit.lake(), "build"], tmp, 1800)
+        if b.returncode:
+            return [f"scope: test project did not build: {(b.stdout + b.stderr)[-400:]}"]
+        reports, log = leanaudit.lean_audit(tmp, ["S"], [], ["S"], leanaudit.DEFAULT_TRUSTED, 1800)
+        core = leanaudit.precompiled_core(tmp, leanaudit.core_source(leanaudit.DEFAULT_TRUSTED))
+    by = {r["theoremName"]: r for r in reports}
+    got = {n: (r.get("usedInProject"), bool(r.get("refutedBy"))) for n, r in by.items()}
+    want = {"helper": (True, False), "top": (False, False), "todo": (False, True)}
+    fails = [] if got == want else [f"scope: (used, refuted) expected {want}, got {got}\n{log[-600:]}"]
+    if not core or not (core / leanaudit.CORE_LIB).exists():
+        fails.append("native auditor: no library was built (audits still work, several times slower)")
+    return fails
+
+
 def main() -> None:
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     project = Path(sys.argv[1]).resolve()
     imports = sys.argv[2:]
-    fails = run(project, imports)
-    total = len(EXPECT) + 2 + 3 + 1 + 1 + 1 + 1 + 1
+    fails = run(project, imports) + scope_check(project)
+    total = len(EXPECT) + 2 + 3 + 1 + 1 + 1 + 1 + 1 + 1
     if fails:
         print(f"SELFTEST FAILED ({len(fails)} of {total} checks):")
         for f in fails:

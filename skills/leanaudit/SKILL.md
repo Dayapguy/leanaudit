@@ -63,6 +63,8 @@ No check flags those. For every theorem you report as proved:
 4. If the claim is in a docstring or `--claim "..."`, `--llm-cmd CMD` adds an
    independent model reading of the statement and a comparison with the claim
    (two model calls per theorem; it can be wrong, and the report says so).
+   Without theorem names it reads only theorems no other project declaration
+   uses; `--llm-all` reads the helper lemmas too.
 
 ## Typical loop
 

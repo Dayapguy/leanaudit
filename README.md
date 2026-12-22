@@ -13,7 +13,7 @@ whether the proof is genuine and whether the statement shows any known
 pattern of saying less than it appears to.
 
 ```
-python leanaudit.py path/to/project [Some.theorem ...] [--brief] [--claim "..."] [--llm-cmd CMD [--probe]]
+python leanaudit.py path/to/project [Some.theorem ...] [--brief] [--claim "..."] [--llm-cmd CMD [--probe] [--llm-all]]
 ```
 
 A lean `--llm-cmd` for Claude Code that uses few tokens per call:
@@ -27,6 +27,10 @@ Re-runs only re-check what changed: a theorem whose statement and project
 definitions are unchanged reuses its earlier result (`--no-cache` turns this
 off; see "Re-runs and the auditor itself" below). Model calls run 4 at a time
 (`--llm-jobs N`).
+
+With `--llm-cmd`, the model reads only the main theorems (below) and the ones
+you name. Helper lemmas get every other check; `--llm-all` sends them to the
+model too.
 
 `--main-only` audits only a project's main theorems: those no other project
 declaration uses. In a sweep most theorems are helper lemmas: on PFR this
@@ -323,6 +327,26 @@ that re-runs with every key cached through the precompiled auditor) passes
 on 4.33.1 core-only, 4.33.1 with Mathlib, and 4.36 core-only. For large
 Mathlib projects, see "Large real projects" below.
 
+**The auditor runs natively (December 2026).** The precompiled auditor was
+only an `.olean`, so Lean ran it in its IR interpreter. A CPU profile of the
+Carleson audit put about three quarters of the samples in the interpreter,
+mostly building the statement cache key: about 9 s for a theorem with large
+definitions, and about 1 s natively, with the same hashes. It is now also
+compiled to a native library and loaded with `--plugin` (if that fails, it runs
+interpreted, with the same results). Statement audit of every theorem,
+`--no-cache`, no kernel replay, on the same 4-vCPU VM:
+
+| Project | Theorems | Interpreted | Native | Results |
+|---|---|---|---|---|
+| Carleson | 2,723 | 44 min 26 s | 18 min 16 s | identical |
+| PFR | 1,037 | 3 min 25 s | 3 min 10 s | identical |
+
+The per-theorem `timings` in a report are wall-clock time, so on a large
+project they include waiting and don't add up to CPU cost.
+
+With `--llm-cmd`, reading only the main theorems means 389 of the 2,699
+PASS/REVIEW theorems on Carleson, and 166 of 1,029 on PFR.
+
 What the cache and sandbox changes cost in speed:
 
 - **Where the cache lives.** Nothing: it is a different folder.
@@ -491,7 +515,8 @@ What it does not cover:
    - project notation used in a statement's source, and `open scoped … in`
 4. **Review packet**: the docstring next to the elaborated statement, its
    fully explicit form (instances and coercions visible), and the bodies of
-   every project definition it uses. `--llm-cmd` makes two separate model calls.
+   every project definition it uses. `--llm-cmd` makes two separate model calls
+   per main theorem (every theorem with `--llm-all`).
    The first is a blind back-translation: the model never sees the claim, so it
    can't rationalize toward it. The second compares that reading with the
    claim (`--claim`, or else the theorem's name and docstring) and grades it
