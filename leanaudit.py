@@ -41,6 +41,7 @@ import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -1376,14 +1377,46 @@ def hits_in(r: dict, hits: list[SourceHit]) -> list[SourceHit]:
     return [h for h in hits if h.file == path and r["line"] - 3 <= h.line <= max(r["endLine"], r["line"])]
 
 
-def theorem_source(project: Path, r: dict) -> str:
+@dataclass
+class _Source:
+    text: str
+
+    @cached_property
+    def raw(self) -> list[str]:
+        return self.text.splitlines()
+
+    @cached_property
+    def clean(self) -> list[str]:
+        return strip_comments(self.text).split("\n")
+
+
+class SourceCache:
+    """Keep only the last module during a judging pass, including for large projects."""
+
+    def __init__(self):
+        self.key = None
+        self.source = _Source("")
+
+    def get(self, project: Path, r: dict) -> _Source:
+        if not r.get("module") or not r.get("line"):
+            return _Source("")
+        path = project / (r["module"].replace(".", "/") + ".lean")
+        try:
+            st = path.stat()
+            key = (str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            if key != self.key:
+                self.source = _Source(path.read_text(encoding="utf-8"))
+                self.key = key
+            return self.source
+        except OSError:
+            self.key = None
+            return _Source("")
+
+
+def theorem_source(project: Path, r: dict, source: _Source | None = None) -> str:
     if not r.get("module") or not r.get("line"):
         return ""
-    f = project / (r["module"].replace(".", "/") + ".lean")
-    try:
-        lines = f.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return ""
+    lines = (source or SourceCache().get(project, r)).raw
     return "\n".join(lines[max(0, r["line"] - 4): max(r.get("endLine", 0), r["line"])])
 
 
@@ -1391,16 +1424,12 @@ _DECL_HEAD = re.compile(r"(?<![\w.'])(theorem|lemma)(?![\w'])")
 _STATEMENT_TOKEN = re.compile(r"[(\[{⟨⦃]|[)\]}⟩⦄]|(?<![\w.'])(?:letI?|haveI?)(?![\w'])|:=(?![:=])")
 
 
-def statement_source(project: Path, r: dict) -> str:
+def statement_source(project: Path, r: dict, source: _Source | None = None) -> str:
     """The declaration's source up to its proof, comments blanked. Notation that appears only in
     the proof (a project's own tactic macro, say) does not change what the theorem says."""
     if not r.get("module") or not r.get("line"):
         return ""
-    f = project / (r["module"].replace(".", "/") + ".lean")
-    try:
-        lines = strip_comments(f.read_text(encoding="utf-8")).split("\n")
-    except OSError:
-        return ""
+    lines = (source or SourceCache().get(project, r)).clean
     decl = "\n".join(lines[r["line"] - 1: max(r.get("endLine", 0), r["line"])])
     head = _DECL_HEAD.search(decl)
     if not head:                  # declared by a project's own command: all of it may be the statement
@@ -1434,7 +1463,7 @@ _AUX_DECL = re.compile(r"(\.(match_\d+|_f|proof_\d+|_unary|_binary|_sunfold|_mut
 
 
 def judge(r: dict, replay: dict[str, str], hits: list[SourceHit], project: Path | None = None,
-          statements_only: bool = False) -> Verdict:
+          statements_only: bool = False, sources: SourceCache | None = None) -> Verdict:
     """statements_only: judge the statement alone, for benchmark statements whose
     proof is `sorry` on purpose (proof-integrity findings are dropped)."""
     fail, vac, review, notes, shared = [], [], [], [], []
@@ -1444,9 +1473,12 @@ def judge(r: dict, replay: dict[str, str], hits: list[SourceHit], project: Path 
         hits = [h for h in hits if h.rule != "sorry"]
         replay = {}
     if project is not None and r.get("found"):
-        src = strip_comments(theorem_source(project, r))
-        said = statement_source(project, r)
-        for tok, h in notation_tokens(hits).items():
+        source = (sources or SourceCache()).get(project, r)
+        # Scope detection strips only the original window, unlike statement extraction.
+        src = strip_comments(theorem_source(project, r, source))
+        tokens = notation_tokens(hits)
+        said = statement_source(project, r, source) if tokens else ""
+        for tok, h in tokens.items():
             if has_token(said, tok):
                 msg = (f"statement uses project notation `{tok}` (defined at {h.file}:{h.line}); "
                        "read the explicit form below, not the source")
@@ -2068,6 +2100,8 @@ def main() -> None:
         return a.claim or f"(theorem name `{r['theoremName'].split('.')[-1]}`) {r.get('doc') or ''}"
     jobs: dict[str, tuple] = {}
 
+    speculative_sources = SourceCache()
+
     def start_llm(r: dict) -> None:
         # Speculative: the replay is not in yet. Only replay or random testing can still
         # make a theorem FAIL or MISLEADING, and those keep the old rule (no model output).
@@ -2077,7 +2111,7 @@ def main() -> None:
         # a helper lemma's statement is not what anyone claims to have proved
         if r.get("usedInProject") and not a.llm_all:
             return
-        if judge(r, {}, hits, project, a.statements_only).level not in ("PASS", "REVIEW"):
+        if judge(r, {}, hits, project, a.statements_only, speculative_sources).level not in ("PASS", "REVIEW"):
             return
         jobs[name] = (pool.submit(backtranslate, a.llm_cmd, r, a.claim, a.votes),
                       pool.submit(propose_probes, a.llm_cmd, r.get("statement", ""), claim_for(r))
@@ -2103,7 +2137,9 @@ def main() -> None:
     else:
         replay = {}
     bg.shutdown()
-    verdicts = [judge(r, replay, hits, project, a.statements_only) for r in reports]
+    sources = SourceCache()
+    verdicts = [judge(r, replay, hits, project, a.statements_only, sources) for r in reports]
+    del sources
     llm: dict[str, dict] = {}
     if pool:
         todo = [(r, v) for r, v in zip(reports, verdicts) if v.level in ("PASS", "REVIEW") and r.get("found")]
