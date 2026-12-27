@@ -41,6 +41,7 @@ import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -999,6 +1000,9 @@ def kernel_replay(project: Path, modules: list[str], timeout: int, cache: bool =
              for p in build.rglob("*.olean")} if cache and build.is_dir() else {}
     digests: dict[str, str] = {}
 
+    # Shared imports recur in many closures. Keep the graph only for this replay
+    # so a later audit sees edits and newly built modules.
+    @lru_cache(maxsize=None)
     def project_imports(m: str) -> set[str] | None:
         # over-approximate: any built project module whose name occurs in the source
         try:
@@ -1023,7 +1027,11 @@ def kernel_replay(project: Path, modules: list[str], timeout: int, cache: bool =
         h = hashlib.sha256(m.encode() + b"|" + salt)
         for x in sorted(closure):
             if x not in digests:
-                digests[x] = hashlib.sha256(built[x].read_bytes()).hexdigest()
+                digest = hashlib.sha256()
+                with built[x].open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(256 * 1024), b""):
+                        digest.update(chunk)
+                digests[x] = digest.hexdigest()
             h.update(f"|{x}={digests[x]}".encode())
         return cdir / h.hexdigest()
 
